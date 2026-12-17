@@ -56,8 +56,44 @@ struct Published {
     track: TrackInfo,
     state: PlaybackState,
     predicting: bool,
+    range: Option<(f64, f64)>,
 }
 impl Published {
+    fn resolve_bounds(
+        &mut self,
+        last: Option<&Self>,
+        min: f64,
+        max: f64,
+        enabled: bool,
+    ) -> Option<(f64, f64)> {
+        // A backward seek can publish a valid new position with no end time.
+        // Keep only the timing bounds, never the prior position or permission.
+        let same = last.filter(|prev| {
+            !self.track.title.is_empty()
+                && self.track.title == prev.track.title
+                && self.track.artist == prev.track.artist
+                && self.track.album == prev.track.album
+                && self.track.source == prev.track.source
+        });
+        let missing = self.track.duration <= 0.;
+        if missing {
+            self.track.duration = same.map_or(0., |prev| prev.track.duration);
+            if self.track.duration <= 0. && max > min {
+                self.track.duration = max;
+            }
+        }
+        let end = self.track.duration;
+        let (lo, hi) = if missing
+            && max <= 0.
+            && let Some((lo, hi)) = same.and_then(|p| p.range)
+        {
+            (lo.max(min), hi.min(end))
+        } else {
+            (min, if max > 0. { max.min(end) } else { end })
+        };
+        self.range = (hi > lo).then_some((lo, hi));
+        self.range.filter(|_| enabled)
+    }
     fn reconcile(&mut self, last: &Self) {
         if self.stamp != last.stamp
             || self.raw != last.raw
@@ -128,6 +164,7 @@ impl Windows {
             return Ok(current);
         }
         let sessions = self.manager.GetSessions()?;
+        let mut changing = None;
         let mut paused = current.filter(|s| status(s) == Some(Status::Paused));
         for i in 0..sessions.Size()? {
             let Ok(s) = sessions.GetAt(i) else { continue };
@@ -136,11 +173,14 @@ impl Windows {
             }
             match status(&s) {
                 Some(Status::Playing) => return Ok(Some(s)),
+                // Buffering during a seek can put the active player into Changing.
+                // Keep its timeline unless another session is actually playing.
+                Some(Status::Changing) if self.active.as_ref() == Some(&s) => changing = Some(s),
                 Some(Status::Paused) if paused.is_none() => paused = Some(s),
                 _ => {}
             }
         }
-        Ok(paused)
+        Ok(changing.or(paused))
     }
 }
 
@@ -183,22 +223,6 @@ impl NowPlaying for Windows {
         let buttons = info.Controls()?;
         let min = timeline.MinSeekTime()?.ticks().max(0) as f64 / 1e7;
         let max = timeline.MaxSeekTime()?.ticks() as f64 / 1e7;
-        let max = if max > 0. {
-            max.min(duration)
-        } else {
-            duration
-        };
-        let controls = Controls {
-            previous: buttons.IsPreviousEnabled()?,
-            next: buttons.IsNextEnabled()?,
-            toggle: buttons.IsPlayPauseToggleEnabled()?
-                || if playing {
-                    buttons.IsPauseEnabled()?
-                } else {
-                    buttons.IsPlayEnabled()?
-                },
-            seek: (buttons.IsPlaybackPositionEnabled()? && max > min).then_some((min, max)),
-        };
         let raw = timeline.Position()?.ticks();
         let mut position = raw.max(0) as f64 / 1e7;
         let stamp = timeline.LastUpdatedTime()?;
@@ -211,9 +235,6 @@ impl NowPlaying for Windows {
                 position += age * rate;
             }
         }
-        if duration > 0. {
-            position = position.min(duration);
-        }
         let track = TrackInfo {
             source: source_name(&s.SourceAppUserModelId()?.to_string_lossy()),
             title: props.Title()?.to_string_lossy(),
@@ -225,7 +246,7 @@ impl NowPlaying for Windows {
         let mut sample = Published {
             stamp: stamp.unix_nanos(),
             raw,
-            track: track.clone(),
+            track,
             state: PlaybackState {
                 position,
                 at,
@@ -233,10 +254,31 @@ impl NowPlaying for Windows {
                 rate,
             },
             predicting: false,
+            range: None,
         };
-        if let Some(last) = &self.timeline {
+        let last = self
+            .timeline
+            .as_ref()
+            .filter(|_| self.active.as_ref() == Some(s));
+        let seek = sample.resolve_bounds(last, min, max, buttons.IsPlaybackPositionEnabled()?);
+        let controls = Controls {
+            previous: buttons.IsPreviousEnabled()?,
+            next: buttons.IsNextEnabled()?,
+            toggle: buttons.IsPlayPauseToggleEnabled()?
+                || if playing {
+                    buttons.IsPauseEnabled()?
+                } else {
+                    buttons.IsPlayEnabled()?
+                },
+            seek,
+        };
+        if let Some(last) = last {
             sample.reconcile(last);
         }
+        if sample.track.duration > 0. {
+            sample.state.position = sample.state.position.min(sample.track.duration);
+        }
+        let track = sample.track.clone();
         let state = sample.state;
         self.timeline = Some(sample);
         self.active = session;
@@ -275,9 +317,9 @@ impl NowPlaying for Windows {
         Ok(())
     }
 }
-#[test]
-fn accepted_seek_holds_only_until_a_fresh_timeline() {
-    let sample = || Published {
+#[cfg(test)]
+fn sample() -> Published {
+    Published {
         stamp: 123,
         raw: 0,
         track: TrackInfo {
@@ -295,7 +337,11 @@ fn accepted_seek_holds_only_until_a_fresh_timeline() {
             rate: 1.,
         },
         predicting: false,
-    };
+        range: None,
+    }
+}
+#[test]
+fn accepted_seek_holds_only_until_a_fresh_timeline() {
     let mut prev = sample();
     prev.seek(42.);
     let mut delayed = sample();
@@ -310,4 +356,49 @@ fn accepted_seek_holds_only_until_a_fresh_timeline() {
     changed.track.title = "two".into();
     changed.reconcile(&delayed);
     assert_eq!(changed.state.position, 0.);
+}
+#[test]
+fn rewind_with_missing_end_keeps_duration_and_new_position() {
+    let mut last = sample();
+    last.state.position = 155.;
+    last.resolve_bounds(None, 0., 180., true);
+    for enabled in [true, false, true] {
+        let mut now = sample();
+        now.track.duration = 0.;
+        now.state.position = 30.;
+        now.stamp += 1;
+        now.raw = 300_000_000;
+        let seek = now.resolve_bounds(Some(&last), 0., 0., enabled);
+        now.reconcile(&last);
+        assert_eq!(now.track, last.track);
+        assert_eq!(now.state.position, 30.);
+        assert_eq!(seek, enabled.then_some((0., 180.)));
+        last = now;
+    }
+}
+#[test]
+fn seek_limits_are_respected_and_a_new_track_starts_clean() {
+    let mut last = sample();
+    last.resolve_bounds(None, 5., 140., true);
+    let mut now = sample();
+    now.track.duration = 0.;
+    assert_eq!(
+        now.resolve_bounds(Some(&last), 0., 0., true),
+        Some((5., 140.))
+    );
+    assert_eq!(
+        now.resolve_bounds(Some(&last), 10., 120., true),
+        Some((10., 120.))
+    );
+    now.track.duration = 200.;
+    assert_eq!(
+        now.resolve_bounds(Some(&last), 0., 200., true),
+        Some((0., 200.))
+    );
+    now.track.title = "another".into();
+    now.track.duration = 0.;
+    assert_eq!(now.resolve_bounds(Some(&last), 0., 0., true), None);
+    assert_eq!(now.track.duration, 0.);
+    assert_eq!(now.resolve_bounds(None, 0., 135., true), Some((0., 135.)));
+    assert_eq!(now.track.duration, 135.);
 }

@@ -35,3 +35,9 @@ Settings still opens the placeholder screen. Field and Waves are temporary backg
 ## Performance
 
 The Windows release build averaged **239.98 FPS** over six one-second samples on Stage at 1920 × 1080, with a 14 px font, 240 FPS cap and VSync off. The Windows watcher was active with no matching session. Process CPU time was 2,609.375 ms over 5.112 seconds, about **2.13 ms per frame**. With focus removed, the app dropped to 10 FPS and used **79.77 MB** of working memory. The test desktop used a GeForce RTX 4090, OpenGL and a 360 Hz display. Laptop performance remains unmeasured.
+
+## Rewind fix
+
+A Windows player can report a new position while temporarily supplying zero for the duration and maximum seek time. GlyphWave now retains the last valid bounds for the same session and track, follows the new position and checks the current seek permission on each update. A fresh duration supersedes the previous one.
+
+Reproduced the missing duration with a muted Windows player rewinding from 2:35 to 0:30 on a three-minute track. After the fix, the dock retained 3:00 and the next keyboard seek reached 0:35 while duration was still missing. Also verified mouse seeking during playback. All 28 tests passed.
