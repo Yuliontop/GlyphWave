@@ -4,7 +4,7 @@ mod config;
 mod lyrics;
 mod media;
 mod render;
-mod scenes;
+pub mod scenes;
 mod ui;
 
 use anyhow::Result;
@@ -19,7 +19,7 @@ fn main() -> Result<()> {
         Default::default()
     });
     tracing::info!(?settings, "Starting Glyphwave");
-    let mut app = app::App::new(settings);
+    let mut app = app::App::new(settings, std::env::args_os().any(|arg| arg == "--pattern"))?;
     EventLoop::new()?.run_app(&mut app)?;
     app.error.map_or(Ok(()), Err)
 }

@@ -6,7 +6,7 @@ pub struct Pipeline {
     bindings: BindGroup,
     dims: Buffer,
     instances: Buffer,
-    cell: [u32; 2],
+    pub(super) cell: [u32; 2],
 }
 
 fn instance_buffer(device: &Device, size: u64) -> Buffer {

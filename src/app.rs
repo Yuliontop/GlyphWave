@@ -18,7 +18,140 @@ use winit::{
     window::{Window, WindowId},
 };
 
+use crate::{
+    render::grid::{Cell, Grid},
+    scenes::{self, Point, Scene, SceneCtx},
+    ui::{
+        self,
+        menu::{Action, Menu, Screen},
+    },
+};
+use winit::event::MouseButton;
+
+#[derive(Default)]
+struct Navigation {
+    screen: Screen,
+    back: Screen,
+}
+
+impl Navigation {
+    fn apply(&mut self, action: Action) -> bool {
+        match action {
+            Action::Listen => self.screen = Screen::Stage,
+            Action::Settings => {
+                self.back = self.screen;
+                self.screen = Screen::Settings;
+            }
+            Action::Back => {
+                self.screen = if self.screen == Screen::Settings {
+                    self.back
+                } else {
+                    Screen::Menu
+                }
+            }
+            Action::Quit => return true,
+        }
+        false
+    }
+}
+
+struct Interface {
+    menu: Menu,
+    nav: Navigation,
+    field: Box<dyn Scene>,
+    rng: rand_pcg::Pcg32,
+    cursor: Option<Point>,
+    previous: Option<Point>,
+    last: f64,
+}
+impl Interface {
+    fn new() -> Result<Self> {
+        Ok(Self {
+            menu: Menu::new()?,
+            nav: Navigation::default(),
+            field: scenes::create("field").expect("Field is built in"),
+            rng: rand_pcg::Pcg32::new(42, 1),
+            cursor: None,
+            previous: None,
+            last: 0.,
+        })
+    }
+    fn hit(&mut self, grid: &Grid, point: Point) -> Option<Action> {
+        match self.nav.screen {
+            Screen::Menu => self.menu.point(&grid.ui, point),
+            screen => ui::hit(screen, grid.ui.cols, point),
+        }
+    }
+    fn key(&mut self, key: KeyCode) -> Option<Action> {
+        match (self.nav.screen, key) {
+            (Screen::Menu, _) => self.menu.key(key),
+            (Screen::Stage, KeyCode::KeyS) => Some(Action::Settings),
+            (_, KeyCode::Escape) => Some(Action::Back),
+            _ => None,
+        }
+    }
+    fn activate(&mut self, events: &ActiveEventLoop, action: Action) {
+        if self.nav.apply(action) {
+            events.exit();
+        }
+        tracing::info!(?action,screen=?self.nav.screen,"Navigation");
+        self.previous = None;
+    }
+    fn draw(&mut self, grid: &mut Grid, t: f64) {
+        grid.lyrics.cells.fill(Cell::default());
+        grid.ui.cells.fill(Cell::default());
+        let dt = (t - self.last) as f32;
+        let velocity = match (self.previous, self.cursor) {
+            (Some((px, py)), Some((x, y))) if dt > 0. => ((x - px) / dt, (y - py) / dt),
+            _ => (0., 0.),
+        };
+        self.previous = self.cursor;
+        self.last = t;
+        if self.nav.screen == Screen::Menu {
+            self.field.update(&mut SceneCtx {
+                t,
+                dt,
+                cols: grid.ui.cols as u16,
+                rows: grid.ui.rows as u16,
+                cursor: self.cursor,
+                cursor_velocity: velocity,
+                song_time: None,
+                intensity: 0.,
+                reduce_motion: false,
+                rng: &mut self.rng,
+            });
+            self.field.draw(&mut grid.background);
+            self.menu.draw(&mut grid.ui, t);
+        } else {
+            grid.background
+                .cells
+                .fill(Cell::new(' ', [0; 4], [7, 12, 25, 255]));
+            ui::placeholder(&mut grid.ui, self.nav.screen, self.cursor);
+        }
+    }
+}
+
+#[test]
+fn back_follows_the_path_to_settings() {
+    let mut nav = Navigation::default();
+    for (action, expected) in [
+        (Action::Settings, Screen::Settings),
+        (Action::Back, Screen::Menu),
+        (Action::Listen, Screen::Stage),
+        (Action::Settings, Screen::Settings),
+        (Action::Back, Screen::Stage),
+        (Action::Back, Screen::Menu),
+    ] {
+        assert!(!nav.apply(action));
+        assert_eq!(nav.screen, expected);
+    }
+    assert!(nav.apply(Action::Quit));
+}
+
 pub struct App {
+    ui: Interface,
+    pattern: bool,
+    shift: bool,
     gpu: Option<Gpu>,
     pending: Option<std::sync::mpsc::Receiver<Result<Atlas>>>,
     settings: Settings,
@@ -30,8 +163,11 @@ pub struct App {
     pub error: Option<anyhow::Error>,
 }
 impl App {
-    pub fn new(settings: Settings) -> Self {
-        Self {
+    pub fn new(settings: Settings, pattern: bool) -> Result<Self> {
+        Ok(Self {
+            ui: Interface::new()?,
+            pattern,
+            shift: false,
             pending: None,
             gpu: None,
             settings,
@@ -41,7 +177,7 @@ impl App {
             focused: true,
             hidden: false,
             error: None,
-        }
+        })
     }
     fn init(&mut self, events: &ActiveEventLoop) -> Result<()> {
         let attrs = Window::default_attributes()
@@ -73,6 +209,7 @@ impl App {
             && let Ok(atlas) = rx.try_recv()
         {
             gpu.change_atlas(atlas?);
+            self.ui.cursor = None;
             self.pending = None;
         }
         let limit = effective_limit(
@@ -82,12 +219,15 @@ impl App {
             self.focused,
         );
         self.pacer.advance(limit);
-        pattern::draw(
-            &mut gpu.grid,
-            self.start.elapsed().as_secs_f64(),
-            &self.settings,
-            self.pacer.fps,
-        );
+        let t = self.start.elapsed().as_secs_f64();
+        if self.pattern {
+            pattern::draw(&mut gpu.grid, t, &self.settings, self.pacer.fps);
+        } else {
+            self.ui.draw(&mut gpu.grid, t);
+            if self.settings.show_fps {
+                pattern::stats(&mut gpu.grid.ui, self.pacer.fps);
+            }
+        }
         if gpu.draw(self.settings.halo)? && self.pacer.presented() && self.settings.show_fps {
             tracing::info!(fps=format_args!("{:.2}",self.pacer.fps),cap=self.settings.fps,vsync=self.settings.vsync,hz=?self.hz,focused=self.focused,cols=gpu.grid.ui.cols,rows=gpu.grid.ui.rows,"Frame sample");
         }
@@ -120,6 +260,7 @@ impl ApplicationHandler for App {
             WindowEvent::Resized(size) => {
                 self.hidden = size.width == 0 || size.height == 0;
                 gpu.resize(size);
+                self.ui.cursor = None;
                 self.pacer = Pacer::new();
                 gpu.window.request_redraw();
             }
@@ -131,6 +272,37 @@ impl ApplicationHandler for App {
                 self.focused = focused;
                 self.pacer = Pacer::new();
             }
+            WindowEvent::ModifiersChanged(modifiers) => self.shift = modifiers.state().shift_key(),
+            WindowEvent::CursorLeft { .. } => self.ui.cursor = None,
+            WindowEvent::CursorMoved { position, .. } if !self.pattern => {
+                let at = gpu.cursor(position);
+                self.ui.cursor = Some(at);
+                if self.ui.nav.screen == Screen::Menu {
+                    self.ui
+                        .field
+                        .pointer_moved(at, self.start.elapsed().as_secs_f64());
+                }
+                let hover = self.ui.hit(&gpu.grid, at).is_some();
+                gpu.window.set_cursor(if hover {
+                    winit::window::CursorIcon::Pointer
+                } else {
+                    winit::window::CursorIcon::Default
+                });
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } if !self.pattern => {
+                if let Some(at) = self.ui.cursor {
+                    if let Some(action) = self.ui.hit(&gpu.grid, at) {
+                        self.ui.activate(events, action);
+                        gpu.window.set_cursor(winit::window::CursorIcon::Default);
+                    } else if self.ui.nav.screen == Screen::Menu {
+                        self.ui.field.click(at, self.start.elapsed().as_secs_f64());
+                    }
+                }
+            }
             WindowEvent::KeyboardInput { event, .. }
                 if event.state == ElementState::Pressed && !event.repeat =>
             {
@@ -138,10 +310,18 @@ impl ApplicationHandler for App {
                 let PhysicalKey::Code(key) = event.physical_key else {
                     return;
                 };
+                if !self.pattern
+                    && !self.shift
+                    && let Some(action) = self.ui.key(key)
+                {
+                    self.ui.activate(events, action);
+                    return;
+                }
+                let fps_key = self.pattern || self.shift;
                 match key {
-                    Digit1 => self.settings.fps = 30,
-                    Digit2 => self.settings.fps = 60,
-                    Digit3 => self.settings.fps = 120,
+                    Digit1 if fps_key => self.settings.fps = 30,
+                    Digit2 if fps_key => self.settings.fps = 60,
+                    Digit3 if fps_key => self.settings.fps = 120,
                     Digit4 => self.settings.fps = 240,
                     Digit5 => self.settings.fps = 360,
                     Digit6 => self.settings.fps = 0,

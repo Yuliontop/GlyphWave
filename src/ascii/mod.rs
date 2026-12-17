@@ -1,3 +1,3 @@
 mod convert;
-mod figlet;
+pub mod figlet;
 mod ramp;

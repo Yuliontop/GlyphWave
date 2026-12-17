@@ -187,6 +187,14 @@ pub fn draw(grid: &mut Grid, seconds: f64, settings: &Settings, fps: f64) {
         }
     }
     if settings.show_fps {
+        stats(ui, fps);
+    }
+}
+
+pub fn stats(ui: &mut GridLayer, fps: f64) {
+    let (w, h) = (ui.cols, ui.rows);
+    let pad = (w / 28).clamp(1, 6);
+    if w > 0 && h > 0 {
         let stats = if fps > 0. {
             format!(" {fps:5.1} FPS   {:5.2} ms   {w} x {h} ", 1000. / fps)
         } else {

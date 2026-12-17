@@ -94,6 +94,14 @@ impl Gpu {
             self.grid = Grid::new(cols, rows);
         }
     }
+    pub fn cursor(&self, p: winit::dpi::PhysicalPosition<f64>) -> (f32, f32) {
+        let [w, h] = self.pipeline.cell;
+        // Match the centered integer origin used by cells.wgsl.
+        (
+            (p.x as f32 - (self.config.width % w / 2) as f32) / w as f32,
+            (p.y as f32 - (self.config.height % h / 2) as f32) / h as f32,
+        )
+    }
     pub fn vsync(&self) -> bool {
         self.config.present_mode == wgpu::PresentMode::Fifo
     }
