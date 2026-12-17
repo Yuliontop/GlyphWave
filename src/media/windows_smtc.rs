@@ -48,8 +48,7 @@ struct Windows {
     timeline: Option<Published>,
 }
 
-// Some controls acknowledge a seek before publishing a new timeline.
-// Only extrapolate across identical OS samples for this particular track.
+// Some players acknowledge a seek before publishing a usable timeline.
 struct Published {
     stamp: i128,
     raw: i64,
@@ -59,15 +58,15 @@ struct Published {
     range: Option<(f64, f64)>,
 }
 impl Published {
-    fn resolve_bounds(
+    fn resolve_timeline(
         &mut self,
         last: Option<&Self>,
         min: f64,
         max: f64,
         enabled: bool,
     ) -> Option<(f64, f64)> {
-        // A backward seek can publish a valid new position with no end time.
-        // Keep only the timing bounds, never the prior position or permission.
+        // Inspect the original fields before filling missing bounds. A player can
+        // publish a new timestamp on every poll even when the timeline is empty.
         let same = last.filter(|prev| {
             !self.track.title.is_empty()
                 && self.track.title == prev.track.title
@@ -76,6 +75,17 @@ impl Published {
                 && self.track.source == prev.track.source
         });
         let missing = self.track.duration <= 0.;
+        if missing
+            && max <= 0.
+            && self.raw <= 0
+            && let Some(prev) = same.filter(|p| p.track.duration > 0.)
+        {
+            // last.seek() already anchored the accepted target (including a
+            // deliberate seek to zero). Advance it only while playing.
+            self.state.position = prev.state.position_at(self.state.at);
+        } else if let Some(prev) = last {
+            self.reconcile(prev);
+        }
         if missing {
             self.track.duration = same.map_or(0., |prev| prev.track.duration);
             if self.track.duration <= 0. && max > min {
@@ -260,7 +270,7 @@ impl NowPlaying for Windows {
             .timeline
             .as_ref()
             .filter(|_| self.active.as_ref() == Some(s));
-        let seek = sample.resolve_bounds(last, min, max, buttons.IsPlaybackPositionEnabled()?);
+        let seek = sample.resolve_timeline(last, min, max, buttons.IsPlaybackPositionEnabled()?);
         let controls = Controls {
             previous: buttons.IsPreviousEnabled()?,
             next: buttons.IsNextEnabled()?,
@@ -272,9 +282,6 @@ impl NowPlaying for Windows {
                 },
             seek,
         };
-        if let Some(last) = last {
-            sample.reconcile(last);
-        }
         if sample.track.duration > 0. {
             sample.state.position = sample.state.position.min(sample.track.duration);
         }
@@ -361,15 +368,15 @@ fn accepted_seek_holds_only_until_a_fresh_timeline() {
 fn rewind_with_missing_end_keeps_duration_and_new_position() {
     let mut last = sample();
     last.state.position = 155.;
-    last.resolve_bounds(None, 0., 180., true);
+    last.resolve_timeline(None, 0., 180., true);
     for enabled in [true, false, true] {
         let mut now = sample();
         now.track.duration = 0.;
         now.state.position = 30.;
         now.stamp += 1;
         now.raw = 300_000_000;
-        let seek = now.resolve_bounds(Some(&last), 0., 0., enabled);
-        now.reconcile(&last);
+        let seek = now.resolve_timeline(Some(&last), 0., 0., enabled);
+
         assert_eq!(now.track, last.track);
         assert_eq!(now.state.position, 30.);
         assert_eq!(seek, enabled.then_some((0., 180.)));
@@ -379,26 +386,73 @@ fn rewind_with_missing_end_keeps_duration_and_new_position() {
 #[test]
 fn seek_limits_are_respected_and_a_new_track_starts_clean() {
     let mut last = sample();
-    last.resolve_bounds(None, 5., 140., true);
+    last.resolve_timeline(None, 5., 140., true);
     let mut now = sample();
     now.track.duration = 0.;
     assert_eq!(
-        now.resolve_bounds(Some(&last), 0., 0., true),
+        now.resolve_timeline(Some(&last), 0., 0., true),
         Some((5., 140.))
     );
     assert_eq!(
-        now.resolve_bounds(Some(&last), 10., 120., true),
+        now.resolve_timeline(Some(&last), 10., 120., true),
         Some((10., 120.))
     );
     now.track.duration = 200.;
     assert_eq!(
-        now.resolve_bounds(Some(&last), 0., 200., true),
+        now.resolve_timeline(Some(&last), 0., 200., true),
         Some((0., 200.))
     );
     now.track.title = "another".into();
     now.track.duration = 0.;
-    assert_eq!(now.resolve_bounds(Some(&last), 0., 0., true), None);
+    assert_eq!(now.resolve_timeline(Some(&last), 0., 0., true), None);
     assert_eq!(now.track.duration, 0.);
-    assert_eq!(now.resolve_bounds(None, 0., 135., true), Some((0., 135.)));
+    assert_eq!(now.resolve_timeline(None, 0., 135., true), Some((0., 135.)));
     assert_eq!(now.track.duration, 135.);
+}
+#[test]
+fn empty_updates_after_slider_release_do_not_undo_the_seek() {
+    for playing in [false, true] {
+        let mut last = sample();
+        last.state.playing = playing;
+        last.resolve_timeline(None, 0., 180., true);
+        for target in [120., 30., 0.] {
+            last.seek(target);
+            let start = last.state.at;
+            for idx in 1..=5 {
+                let mut now = sample();
+                now.track.duration = 0.;
+                now.stamp = last.stamp + 1;
+                now.state.position = 0.;
+                now.state.playing = playing;
+                now.state.at = start + Duration::from_millis(300 * idx);
+                let seek = now.resolve_timeline(Some(&last), 0., 0., true);
+
+                assert_eq!(seek, Some((0., 180.)));
+                let elapsed = if playing { idx as f64 * 0.3 } else { 0. };
+                assert!(
+                    (now.state.position - target - elapsed).abs() < 1e-6,
+                    "target={target}, actual={}",
+                    now.state.position
+                );
+                last = now;
+            }
+        }
+    }
+}
+#[test]
+fn real_start_and_track_change_override_previous_seek() {
+    let mut last = sample();
+    last.seek(120.);
+    for changed in [false, true] {
+        let mut now = sample();
+        now.state.position = 0.;
+        now.stamp += 1;
+        if changed {
+            now.track.title = "two".into();
+            now.track.duration = 0.;
+        }
+        now.resolve_timeline(Some(&last), 0., 0., true);
+
+        assert_eq!(now.state.position, 0.);
+    }
 }

@@ -57,11 +57,12 @@ pub enum Command {
 
 struct Request(u64, Operation);
 enum Operation {
-    Control(Command),
+    Control(Command, Instant),
     Offset(i32),
 }
 #[derive(Clone, Default)]
 struct Feed {
+    handled: Option<Instant>,
     generation: u64,
     rejected: u64,
     report: Option<Report>,
@@ -116,6 +117,7 @@ async fn watch_player(
     let mut failures = 0;
     let mut generation = 0;
     let mut rejected = 0;
+    let mut handled = None;
     let mut controls = Controls::default();
     loop {
         let sample = tokio::time::timeout(Duration::from_millis(750), player.snapshot()).await;
@@ -137,6 +139,7 @@ async fn watch_player(
                 if tx
                     .send(Feed {
                         report,
+                        handled,
                         generation,
                         rejected,
                         offset,
@@ -176,9 +179,10 @@ async fn watch_player(
             _=wake.notified()=>{},
             request=commands.recv()=>{
                 let Some(Request(id,op))=request else {break};
+                if let Operation::Control(_,sent)=&op {handled=Some(*sent);}
                 if id!=generation || failures>0 {rejected+=1;continue;}
                 match op {
-                    Operation::Control(cmd)=>{
+                    Operation::Control(cmd,_)=>{
                         if !controls.allows(cmd) {rejected+=1;continue;}
                         match tokio::time::timeout(Duration::from_secs(2),player.command(cmd)).await {
                             Ok(Ok(()))=>tracing::debug!(?cmd,"Playback command accepted"),
@@ -300,12 +304,18 @@ impl Media {
             .map(|r| r.controls)
             .unwrap_or_default()
     }
-    pub fn send(&self, cmd: Command) -> bool {
-        self.controls().allows(cmd)
-            && self
-                .commands
-                .try_send(Request(self.generation(), Operation::Control(cmd)))
-                .is_ok()
+    pub fn send(&self, cmd: Command) -> Option<Instant> {
+        if !self.controls().allows(cmd) {
+            return None;
+        }
+        let sent = Instant::now();
+        self.commands
+            .try_send(Request(self.generation(), Operation::Control(cmd, sent)))
+            .ok()?;
+        Some(sent)
+    }
+    pub fn handled(&self, sent: Instant) -> bool {
+        self.current.handled.is_some_and(|stamp| stamp >= sent)
     }
     pub fn adjust_offset(&self, delta: i32) -> bool {
         self.track().is_some()
@@ -415,7 +425,10 @@ mod tests {
         feed.changed().await.unwrap();
         assert!(feed.borrow().report.as_ref().unwrap().state.playing);
         commands
-            .send(Request(1, Operation::Control(Command::PlayPause)))
+            .send(Request(
+                1,
+                Operation::Control(Command::PlayPause, Instant::now()),
+            ))
             .await
             .unwrap();
         tokio::time::timeout(
@@ -462,10 +475,28 @@ mod tests {
         assert!(rx.try_recv().is_err());
         dock.release(&media, 2.);
         dock.release(&media, 3.);
-        assert!(matches!(
-            rx.try_recv(),
-            Ok(Request(1, Operation::Control(Command::SeekTo(90.))))
-        ));
+        let Request(1, Operation::Control(Command::SeekTo(90.), sent)) = rx.try_recv().unwrap()
+        else {
+            panic!("expected seek")
+        };
+        // Stale samples in flight must not flick the slider back on release.
+        assert_eq!(dock.song_time(&media), Some(90.2));
+        tx.send_replace(Feed {
+            report: Some(report.clone()),
+            generation: 1,
+            ..Default::default()
+        });
+        dock.poll(&mut media, 3.);
+        assert_eq!(dock.song_time(&media), Some(90.2));
+        report.state.position = 89.;
+        tx.send_replace(Feed {
+            report: Some(report.clone()),
+            generation: 1,
+            handled: Some(sent),
+            ..Default::default()
+        });
+        dock.poll(&mut media, 3.1);
+        assert_eq!(dock.song_time(&media), Some(89.2));
         assert!(rx.try_recv().is_err());
         dock.press(&ui, &media, (60., 43.), 4.);
         report.controls = Controls::default();

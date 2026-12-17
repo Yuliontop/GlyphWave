@@ -41,3 +41,9 @@ The Windows release build averaged **239.98 FPS** over six one-second samples on
 A Windows player can report a new position while temporarily supplying zero for the duration and maximum seek time. GlyphWave now retains the last valid bounds for the same session and track, follows the new position and checks the current seek permission on each update. A fresh duration supersedes the previous one.
 
 Reproduced the missing duration with a muted Windows player rewinding from 2:35 to 0:30 on a three-minute track. After the fix, the dock retained 3:00 and the next keyboard seek reached 0:35 while duration was still missing. Also verified mouse seeking during playback. All 28 tests passed.
+
+## Slider position after release
+
+When Windows sends a fresh timestamp with zero position, duration and maximum seek time together, the previous fix retained the length but lost the position. The dock now holds the released position until the worker reports the command result. For the same track, the clock follows the accepted seek through empty reports, advancing only during playback. A complete timeline takes precedence again as soon as it arrives.
+
+A muted Windows test player published repeated all-zero updates for about one second after each drag. The old build showed zero while the player was at two minutes. Retesting the fix at 2:00, 0:30 and a deliberate 0:00 verified forward, backward and start-of-track jumps while paused and playing. All 30 tests passed.

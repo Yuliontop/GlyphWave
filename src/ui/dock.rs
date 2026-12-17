@@ -139,6 +139,7 @@ impl Layout {
 #[derive(Default)]
 pub struct Dock {
     drag: Option<f64>,
+    pending_seek: Option<(std::time::Instant, f64)>,
     active: f64,
     toast: Option<(String, f64)>,
     pub waves: bool,
@@ -161,6 +162,12 @@ impl Dock {
     pub fn poll(&mut self, m: &mut Media, t: f64) {
         let (id, failed, offset) = (m.generation(), m.rejected(), m.offset());
         m.poll();
+        if id != m.generation()
+            || m.track().is_none()
+            || self.pending_seek.is_some_and(|(sent, _)| m.handled(sent))
+        {
+            self.pending_seek = None;
+        }
         if id != m.generation() {
             self.cancel();
             self.toast = None;
@@ -171,8 +178,13 @@ impl Dock {
             self.notify(t, "Player declined the action");
         }
     }
-    pub fn song_time(&self, m: &Media) -> Option<f64> {
+    // Hold the released thumb until a report covers that specific command.
+    fn preview(&self) -> Option<f64> {
         self.drag
+            .or_else(|| self.pending_seek.map(|(_, target)| target))
+    }
+    pub fn song_time(&self, m: &Media) -> Option<f64> {
+        self.preview()
             .map(|p| m.preview_time(p))
             .or_else(|| m.song_time())
     }
@@ -188,8 +200,12 @@ impl Dock {
             .is_some_and(|target| target.enabled(m.controls()))
     }
     fn send(&mut self, m: &Media, cmd: Command, t: f64) {
-        if !m.send(cmd) {
+        let Some(sent) = m.send(cmd) else {
             self.notify(t, "Control unavailable");
+            return;
+        };
+        if let Command::SeekTo(target) = cmd {
+            self.pending_seek = Some((sent, target));
         }
     }
     pub fn release(&mut self, m: &Media, t: f64) {
@@ -238,7 +254,8 @@ impl Dock {
                 self.cancel();
                 if let Some((a, b)) = m.controls().seek {
                     let step = if key == ArrowLeft { -5. } else { 5. };
-                    self.send(m, Command::SeekTo((m.position() + step).clamp(a, b)), t);
+                    let pos = self.preview().unwrap_or_else(|| m.position());
+                    self.send(m, Command::SeekTo((pos + step).clamp(a, b)), t);
                 } else {
                     self.notify(t, "Seek unavailable");
                 }
@@ -263,7 +280,7 @@ impl Dock {
         let track = m.track();
         let y = l.bar.y + 1;
         let duration = track.map_or(0., |tr| tr.duration);
-        let pos = self.drag.unwrap_or_else(|| m.position());
+        let pos = self.preview().unwrap_or_else(|| m.position());
         if track.is_none() && ui.rows >= 10 {
             centered(
                 ui,
