@@ -19,7 +19,7 @@ fn main() -> Result<()> {
         Default::default()
     });
     tracing::info!(?settings, "Starting Glyphwave");
-    let mut app = app::App::default();
+    let mut app = app::App::new(settings);
     EventLoop::new()?.run_app(&mut app)?;
     app.error.map_or(Ok(()), Err)
 }

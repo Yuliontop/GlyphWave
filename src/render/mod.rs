@@ -1,4 +1,6 @@
-mod atlas;
+pub mod atlas;
 pub mod gpu;
 mod grid;
-mod pacing;
+pub mod pacing;
+pub mod pattern;
+mod pipeline;
