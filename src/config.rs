@@ -13,6 +13,7 @@ pub struct Settings {
     pub show_fps: bool,
     pub halo: u8,
     pub reduce_flashing: bool,
+    pub lyric_offset_ms: i32,
 }
 
 impl Default for Settings {
@@ -25,6 +26,7 @@ impl Default for Settings {
             show_fps: false,
             halo: 60,
             reduce_flashing: true,
+            lyric_offset_ms: 0,
         }
     }
 }

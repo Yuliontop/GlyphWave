@@ -116,7 +116,7 @@ impl Menu {
         self.list.selected = i;
         Some(ITEMS[i])
     }
-    pub fn draw(&self, ui: &mut GridLayer, t: f64) {
+    pub fn draw(&self, ui: &mut GridLayer, t: f64, media: Option<&crate::media::Media>) {
         let (w, h) = (ui.cols, ui.rows);
         let layout = self.layout(w, h);
         let x = layout.left;
@@ -134,13 +134,26 @@ impl Menu {
                 t,
             );
         }
-        let status = if w >= 54 {
-            "○ Nothing playing yet  ─  Start a song anywhere"
-        } else {
-            "○ Nothing playing yet"
-        };
-        if h >= 9 {
-            ui.text(x, layout.status, status, DIM, [7, 12, 25, 235]);
+        if h >= 9
+            && let Some(media) = media
+        {
+            let available = if w >= 126 && h >= 22 {
+                w - x * 2 - 49
+            } else {
+                w.saturating_sub(2 * x)
+            };
+            let status = media.status(available);
+            ui.text(
+                x,
+                layout.status,
+                &status,
+                if media.playing() {
+                    super::widgets::MINT
+                } else {
+                    DIM
+                },
+                [7, 12, 25, 235],
+            );
         }
         if w >= 126 && h >= 22 {
             let hint = "↑ ↓  Move    Enter  Select    1 2 3  Shortcuts";
@@ -149,7 +162,7 @@ impl Menu {
                 layout.status,
                 hint,
                 DIM,
-                CLEAR,
+                [7, 12, 25, 235],
             );
         }
     }
@@ -186,7 +199,7 @@ mod tests {
         assert_eq!(menu.key(KeyCode::Enter), Some(Action::Listen));
         for (w, h) in [(150, 45), (80, 25), (59, 20), (24, 9), (400, 120)] {
             let mut grid = Grid::new(w, h);
-            menu.draw(&mut grid.ui, 0.);
+            menu.draw(&mut grid.ui, 0., None);
             let layout = menu.layout(w, h);
             if w < 60 {
                 assert!(!layout.large);
@@ -219,7 +232,7 @@ mod tests {
         }
         for w in [0, 1, 9, 59, 60, 90, 100, 240] {
             for h in 0..40 {
-                menu.draw(&mut Grid::new(w, h).ui, 1.);
+                menu.draw(&mut Grid::new(w, h).ui, 1., None);
             }
         }
     }

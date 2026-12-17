@@ -57,6 +57,7 @@ impl Navigation {
 
 struct Interface {
     menu: Menu,
+    media: Option<crate::media::Media>,
     nav: Navigation,
     field: Box<dyn Scene>,
     rng: rand_pcg::Pcg32,
@@ -65,9 +66,10 @@ struct Interface {
     last: f64,
 }
 impl Interface {
-    fn new() -> Result<Self> {
+    fn new(media: Option<crate::media::Media>) -> Result<Self> {
         Ok(Self {
             menu: Menu::new()?,
+            media,
             nav: Navigation::default(),
             field: scenes::create("field").expect("Field is built in"),
             rng: rand_pcg::Pcg32::new(42, 1),
@@ -115,18 +117,26 @@ impl Interface {
                 rows: grid.ui.rows as u16,
                 cursor: self.cursor,
                 cursor_velocity: velocity,
-                song_time: None,
+                song_time: self.media.as_ref().and_then(|m| m.song_time()),
                 intensity: 0.,
                 reduce_motion: false,
                 rng: &mut self.rng,
             });
             self.field.draw(&mut grid.background);
-            self.menu.draw(&mut grid.ui, t);
+            self.menu.draw(&mut grid.ui, t, self.media.as_ref());
         } else {
             grid.background
                 .cells
                 .fill(Cell::new(' ', [0; 4], [7, 12, 25, 255]));
             ui::placeholder(&mut grid.ui, self.nav.screen, self.cursor);
+            if self.nav.screen == Screen::Stage
+                && grid.ui.rows >= 10
+                && let Some(media) = &self.media
+            {
+                let status = media.status(grid.ui.cols);
+                let y = grid.ui.rows / 2 + 2;
+                crate::ui::widgets::centered(&mut grid.ui, y, &status, crate::ui::widgets::MINT);
+            }
         }
     }
 }
@@ -164,8 +174,17 @@ pub struct App {
 }
 impl App {
     pub fn new(settings: Settings, pattern: bool) -> Result<Self> {
+        let media = if pattern {
+            None
+        } else {
+            Some(crate::media::Media::start(
+                std::env::args_os().any(|arg| arg == "--mock"),
+                std::env::args_os().any(|arg| arg == "--trace-sync"),
+                settings.lyric_offset_ms,
+            )?)
+        };
         Ok(Self {
-            ui: Interface::new()?,
+            ui: Interface::new(media)?,
             pattern,
             shift: false,
             pending: None,
@@ -212,11 +231,14 @@ impl App {
             self.ui.cursor = None;
             self.pending = None;
         }
+        if let Some(media) = &mut self.ui.media {
+            media.poll();
+        }
         let limit = effective_limit(
             self.settings.fps,
             self.settings.vsync,
             self.hz,
-            self.focused,
+            self.focused || self.ui.media.as_ref().is_some_and(|m| m.playing()),
         );
         self.pacer.advance(limit);
         let t = self.start.elapsed().as_secs_f64();
@@ -316,6 +338,11 @@ impl ApplicationHandler for App {
                 {
                     self.ui.activate(events, action);
                     return;
+                }
+                if self.ui.nav.screen == Screen::Stage
+                    && let Some(m) = &self.ui.media
+                {
+                    m.key(key);
                 }
                 let fps_key = self.pattern || self.shift;
                 match key {

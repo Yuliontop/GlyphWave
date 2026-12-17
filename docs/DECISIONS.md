@@ -21,3 +21,11 @@
 - Drive field animation with elapsed time and 3D simplex noise. Record pointer samples as they arrive to retain short strokes between redraws. Limit concurrent ripples to five.
 - Retain the Phase 1 renderer under `--pattern`. Give plain 1, 2 and 3 to menu actions and use Shift with the numbered keys for the frame caps.
 - Keep the status line static until Phase 3. Escape from Settings returns to its caller. Stage has a temporary Settings link and S shortcut until the playback dock arrives.
+
+## Phase 3
+
+- The revised menu uses smaller FIGlet lettering and anchors the wordmark at top left and actions at bottom left. Compact layouts fall back to ordinary lettering.
+- Collect [Windows media sessions](https://learn.microsoft.com/en-us/uwp/api/windows.media.control.globalsystemmediatransportcontrolssessionmanager) on a dedicated thread with a single-thread Tokio runtime. Use a watch channel for the latest coherent metadata and playback state so a minimized window never builds up a queue of stale updates.
+- Prefer the current playing session, then another playing session, then a paused one. Allow an explicit source ID for isolated testing. Wake on session changes and check every 300 ms for metadata, position or state changes.
+- Convert the Windows position timestamp to a monotonic anchor. Snap on new tracks, pauses and seeks larger than 400 ms. Ease smaller corrections over 250 ms. Persist track-specific lyric offsets separately from the displayed playhead.
+- Keep test playback controls restricted to mock mode until Phase 4. The [checkpoint notes](CHECKPOINT-3.md) include the measured timing and the player-dependent seek limitation.

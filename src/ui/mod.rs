@@ -1,7 +1,7 @@
 mod dock;
 pub mod menu;
 mod settings;
-mod widgets;
+pub mod widgets;
 
 use crate::{
     render::grid::GridLayer,

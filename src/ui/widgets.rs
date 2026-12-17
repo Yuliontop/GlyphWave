@@ -52,6 +52,11 @@ impl AsciiButton {
         }) / 2)
             .min(4);
         let ink = if active { MINT } else { WHITE };
+        // Keep the moving pattern out of the letter spacing and brackets.
+        for y in r.y..(r.y + r.height).min(layer.rows) {
+            layer.cells[y * layer.cols + r.x..y * layer.cols + r.x + r.width]
+                .fill(crate::render::grid::Cell::new(' ', ink, [7, 12, 25, 225]));
+        }
         if large {
             for (dy, line) in self.art.lines.iter().enumerate() {
                 layer.text(r.x + pad, r.y + dy, line, ink, CLEAR);
