@@ -82,6 +82,9 @@ impl Gpu {
             fast_mode,
         })
     }
+    pub fn cell(&self) -> [u32; 2] {
+        self.pipeline.cell
+    }
     pub fn change_atlas(&mut self, atlas: Atlas) {
         self.pipeline.change_atlas(&self.device, &self.queue, atlas);
         self.layout(self.config.width, self.config.height);

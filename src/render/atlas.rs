@@ -1,5 +1,9 @@
 use anyhow::{Result, ensure};
 use fontdue::Font;
+use std::sync::Arc;
+
+pub const OVERFLOW: u16 = 288;
+pub const EXTRA_LIMIT: usize = 512;
 
 const FONT: &[u8] = include_bytes!("../../assets/fonts/JetBrainsMono-Regular.ttf");
 pub const EXTRA: &str = "·•●○◆◇★☆✦←↑→↓—";
@@ -46,6 +50,7 @@ pub fn glyph(c: char) -> u16 {
 }
 
 pub struct Atlas {
+    pub symbols: Arc<[char]>,
     pub cell: [u32; 2],
     pub size: [u32; 2],
     pub pixels: Vec<u8>,
@@ -53,12 +58,16 @@ pub struct Atlas {
 
 impl Atlas {
     pub fn new(px: u32) -> Result<Self> {
+        Self::with_symbols(px, Arc::default())
+    }
+    pub fn with_symbols(px: u32, symbols: Arc<[char]>) -> Result<Self> {
+        ensure!(symbols.len() <= EXTRA_LIMIT, "Too many extra symbols");
         let font = Font::from_bytes(FONT, Default::default()).map_err(anyhow::Error::msg)?;
         let px = px as f32;
         let w = font.metrics('M', px).advance_width.round() as usize;
         let h = (px * 1.15).round() as usize;
         let stride = w * COLUMNS;
-        let rows = (Icon::Settings.first() as usize + 2).div_ceil(COLUMNS);
+        let rows = (OVERFLOW as usize + symbols.len()).div_ceil(COLUMNS);
         let mut pixels = vec![0; stride * rows * h];
         let baseline = (h as i32 + font.metrics('H', px).height as i32) / 2;
         for c in (' '..='~').chain('─'..='▟').chain(EXTRA.chars()) {
@@ -107,12 +116,79 @@ impl Atlas {
                 }
             }
         }
+        // Only load an installed fallback font on the atlas worker when needed.
+        let mut fallback = [None, None, None];
+        for (i, &ch) in symbols.iter().enumerate() {
+            let id = OVERFLOW as usize + i;
+            let start = id / COLUMNS * h * stride + id % COLUMNS * w;
+            let face = if font.has_glyph(ch) {
+                &font
+            } else {
+                let slot = match ch {
+                    '\u{ac00}'..='\u{d7af}' => 0,
+                    '\u{3040}'..='\u{9fff}' => 1,
+                    _ => 2,
+                };
+                fallback[slot]
+                    .get_or_insert_with(|| system_font(ch, slot))
+                    .as_ref()
+                    .unwrap_or(&font)
+            };
+            let (m, bitmap) = if face.has_glyph(ch) {
+                face.rasterize(ch, px)
+            } else {
+                font.rasterize('?', px)
+            };
+            let width = m.width.min(w);
+            let height = m.height.min(h);
+            let top = (baseline - m.ymin - m.height as i32).clamp(0, (h - height) as i32) as usize;
+            for y in 0..height {
+                for x in 0..width {
+                    let left = x * m.width / width;
+                    let right = (x + 1) * m.width / width;
+                    let row = y * m.height / height * m.width;
+                    pixels[start + (y + top) * stride + x + (w - width) / 2] = bitmap
+                        [row + left..row + right]
+                        .iter()
+                        .copied()
+                        .max()
+                        .unwrap_or_default();
+                }
+            }
+        }
         Ok(Self {
+            symbols,
             cell: [w as u32, h as u32],
             size: [stride as u32, (rows * h) as u32],
             pixels,
         })
     }
+}
+
+#[cfg(windows)]
+fn system_font(ch: char, slot: usize) -> Option<Font> {
+    let root = std::path::PathBuf::from(std::env::var_os("WINDIR")?).join("Fonts");
+    let names = match slot {
+        0 => ["malgun.ttf", "msyh.ttc"],
+        1 => ["msyh.ttc", "msgothic.ttc"],
+        _ => ["segoeui.ttf", "seguisym.ttf"],
+    };
+    names.into_iter().find_map(|name| {
+        let data = std::fs::read(root.join(name)).ok()?;
+        let f = Font::from_bytes(
+            data,
+            fontdue::FontSettings {
+                load_substitutions: false,
+                ..Default::default()
+            },
+        )
+        .ok()?;
+        f.has_glyph(ch).then_some(f)
+    })
+}
+#[cfg(not(windows))]
+fn system_font(_: char, _: usize) -> Option<Font> {
+    None
 }
 
 // JetBrains Mono lacks the three stars. Supersample the alternating outer

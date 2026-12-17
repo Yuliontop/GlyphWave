@@ -58,6 +58,7 @@ impl Navigation {
 struct Interface {
     menu: Menu,
     dock: ui::dock::Dock,
+    lyrics: Option<crate::lyrics::Viewer>,
     stage: Box<dyn Scene>,
     media: Option<crate::media::Media>,
     nav: Navigation,
@@ -71,6 +72,14 @@ impl Interface {
     fn new(media: Option<crate::media::Media>) -> Result<Self> {
         Ok(Self {
             menu: Menu::new()?,
+            lyrics: media
+                .as_ref()
+                .map(|_| {
+                    crate::lyrics::Viewer::new(
+                        std::env::args_os().any(|arg| arg == "--offline" || arg == "--mock"),
+                    )
+                })
+                .transpose()?,
             dock: Default::default(),
             stage: scenes::stage_field(),
             media,
@@ -145,7 +154,11 @@ impl Interface {
                         *channel = (*channel as u16 * 3 / 5) as u8;
                     }
                 }
-                self.dock.draw(&mut grid.ui, media, self.cursor, t);
+                if let Some(lyrics) = &self.lyrics {
+                    lyrics.draw(&mut grid.lyrics, ctx.song_time);
+                    self.dock.draw(&mut grid.ui, media, self.cursor, t);
+                    self.dock.badge(&mut grid.ui, lyrics.badge(t), t);
+                }
             } else {
                 self.field.update(&mut ctx);
                 self.field.draw(&mut grid.background);
@@ -248,13 +261,29 @@ impl App {
         if let Some(rx) = &self.pending
             && let Ok(atlas) = rx.try_recv()
         {
-            gpu.change_atlas(atlas?);
-            self.ui.cursor = None;
-            self.ui.dock.cancel();
+            let atlas = atlas?;
+            if let Some(viewer) = &mut self.ui.lyrics {
+                viewer.loaded = atlas.symbols.clone();
+            }
+            if gpu.cell() != atlas.cell {
+                self.ui.cursor = None;
+                self.ui.dock.cancel();
+            }
+            gpu.change_atlas(atlas);
             self.pending = None;
         }
         if let Some(media) = &mut self.ui.media {
             self.ui.dock.poll(media, self.start.elapsed().as_secs_f64());
+            if let Some(lyrics) = &mut self.ui.lyrics {
+                lyrics.poll(media);
+                if self.pending.is_none()
+                    && !lyrics.wanted.is_empty()
+                    && lyrics.loaded != lyrics.wanted
+                {
+                    self.pending =
+                        Some(build_atlas(self.settings.font_size, lyrics.wanted.clone()));
+                }
+            }
         }
         let limit = effective_limit(
             self.settings.fps,
@@ -277,6 +306,13 @@ impl App {
         }
         Ok(())
     }
+}
+fn build_atlas(px: u32, symbols: Arc<[char]>) -> std::sync::mpsc::Receiver<Result<Atlas>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(Atlas::with_symbols(px, symbols));
+    });
+    rx
 }
 fn refresh(window: &Window) -> Option<f64> {
     window
@@ -415,12 +451,14 @@ impl ApplicationHandler for App {
                             self.settings.font_size - 1
                         }
                         .clamp(8, 64);
-                        let (tx, rx) = std::sync::mpsc::channel();
-                        self.pending = Some(rx);
+                        let symbols = self
+                            .ui
+                            .lyrics
+                            .as_ref()
+                            .map(|l| l.wanted.clone())
+                            .unwrap_or_default();
+                        self.pending = Some(build_atlas(px, symbols));
                         self.settings.font_size = px;
-                        std::thread::spawn(move || {
-                            let _ = tx.send(Atlas::new(px));
-                        });
                     }
                     KeyV => {
                         gpu.set_vsync(!gpu.vsync());

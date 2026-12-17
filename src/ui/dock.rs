@@ -271,6 +271,20 @@ impl Dock {
             _ => {}
         }
     }
+    pub fn badge(&self, ui: &mut GridLayer, text: &str, t: f64) {
+        if text.is_empty() || !self.visible(t) || ui.rows < 3 || ui.cols < 20 {
+            return;
+        }
+        let layout = Layout::new(ui);
+        let x = if layout.title_width >= text.len() {
+            layout.title
+        } else {
+            layout.bar.x
+        };
+        if x + text.len() <= layout.buttons[3].1.x {
+            ui.text(x, layout.bar.y, text, LILAC, PANEL);
+        }
+    }
     pub fn draw(&self, ui: &mut GridLayer, m: &Media, cursor: Option<Point>, t: f64) {
         if ui.rows < 3 || ui.cols < 12 {
             return;

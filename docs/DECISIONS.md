@@ -37,3 +37,11 @@
 - Check the selected Windows session's capabilities before enabling a control. Check again in the media worker, which rejects requests from older track generations. Use separate play or pause commands when the player lacks a toggle.
 - On drag, preview the prospective time locally, applying lyric offsets only to the scene clock. Send one absolute seek on release. When Windows acknowledges a seek but repeats an identical timeline, extrapolate from the accepted target until it publishes a fresh timestamp or position. External seeks still depend on updates from the player.
 - The gear and S open the existing Settings placeholder. Set `auto_hide_dock = true` in the TOML file to enable the four-second timeout. The default keeps the dock visible.
+
+## Phase 5
+
+- Run the provider and cache on a separate current-thread Tokio runtime. Coalesce requests, cancel superseded lookups and only accept results from the current track generation. The existing playback thread can continue processing seeks during a request.
+- Use [LRCLIB's documented API](https://lrclib.net/docs) with a versioned desktop client identifier. No repository URL is configured. Space calls by at least 800 ms and honor provider cooldowns. Use the original title first, then a cleaned title and a search. Prefer synced results and reject known length discrepancies over three seconds.
+- Cache the raw provider payload, including the normalized key for collision checks. Keep creation time in JSON and update file modification time for LRU eviction. A cache-only flag allows offline playback. Mock lyrics bypass the provider.
+- Interpret positive LRC file offsets as displaying earlier. Per-track and global user adjustments remain on the display clock. Keep the selected word visible through a pending seek and reuse the existing protections against empty Windows reports.
+- Keep the preview at regular cell size with a mint highlight. Render extra lyric characters in a bounded extension of the existing atlas, built off the render thread. Continue to use one GPU draw call.

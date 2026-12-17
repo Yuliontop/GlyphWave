@@ -16,12 +16,12 @@ use tokio::sync::{Notify, mpsc, watch};
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct TrackInfo {
-    source: String,
+    pub source: String,
     pub title: String,
     pub artist: String,
-    album: String,
+    pub album: String,
     pub duration: f64,
-    embedded_lrc: Option<&'static str>,
+    pub embedded_lrc: Option<&'static str>,
 }
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Controls {
