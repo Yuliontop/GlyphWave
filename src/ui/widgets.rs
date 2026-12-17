@@ -24,15 +24,15 @@ pub struct AsciiButton {
     pub art: Banner,
 }
 impl AsciiButton {
-    pub fn bounds(&self, cols: usize, y: usize, large: bool, compact: bool) -> Rect {
+    pub fn bounds(&self, left: usize, cols: usize, y: usize, large: bool, compact: bool) -> Rect {
         let text = if large {
             self.art.width
         } else {
             self.label.len()
         };
-        let width = (text + 10).min(cols);
+        let width = (text + 8).min(cols - left);
         Rect {
-            x: (cols - width) / 2,
+            x: left,
             y,
             width,
             height: if compact {
@@ -45,13 +45,19 @@ impl AsciiButton {
         }
     }
     pub fn draw(&self, layer: &mut GridLayer, r: Rect, large: bool, active: bool, t: f64) {
+        let pad = (r.width.saturating_sub(if large {
+            self.art.width
+        } else {
+            self.label.len()
+        }) / 2)
+            .min(4);
         let ink = if active { MINT } else { WHITE };
         if large {
             for (dy, line) in self.art.lines.iter().enumerate() {
-                centered(layer, r.y + dy, line, ink);
+                layer.text(r.x + pad, r.y + dy, line, ink, CLEAR);
             }
         } else {
-            centered(layer, r.y + r.height / 2, self.label, ink);
+            layer.text(r.x + pad, r.y + r.height / 2, self.label, ink, CLEAR);
         }
         let width = if large {
             self.art.width
@@ -59,19 +65,12 @@ impl AsciiButton {
             self.label.len()
         };
         if active && r.width >= width + 4 {
-            let offset = if r.width >= width + 10 {
-                1 + (t * 4.).sin().is_sign_positive() as usize
+            let offset = if r.width >= width + 8 {
+                (t * 4.).sin().is_sign_positive() as usize
             } else {
                 0
             };
             let row = r.y + r.height / 2;
-            if large {
-                for (dy, (a, b)) in [("╲", "╱"), ("╱", "╲")].into_iter().enumerate() {
-                    layer.text(r.x + offset, row - 1 + dy, a, MINT, CLEAR);
-                    layer.text(r.x + r.width - 1 - offset, row - 1 + dy, b, MINT, CLEAR);
-                }
-                return;
-            }
             layer.text(r.x + offset, row, ">", MINT, CLEAR);
             layer.text(r.x + r.width - 1 - offset, row, "<", MINT, CLEAR);
         }

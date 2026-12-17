@@ -1,4 +1,4 @@
-use super::widgets::{AsciiButton, AsciiList, CLEAR, DIM, WHITE, centered};
+use super::widgets::{AsciiButton, AsciiList, CLEAR, DIM, WHITE};
 use crate::{
     ascii::figlet::{Banner, menu_font},
     render::grid::{Cell, GridLayer},
@@ -26,6 +26,7 @@ pub enum Action {
 const ITEMS: [Action; 3] = [Action::Listen, Action::Settings, Action::Quit];
 
 struct Layout {
+    left: usize,
     title_y: usize,
     large_title: bool,
     large: bool,
@@ -40,7 +41,10 @@ pub struct Menu {
 
 impl Menu {
     pub fn new() -> Result<Self> {
-        let font = menu_font()?;
+        let font = figlet_rs::FIGlet::from_content(include_str!(
+            "../../assets/figlet/glyphwave-compact.flf"
+        ))
+        .map_err(anyhow::Error::msg)?;
         let button = |label| -> Result<AsciiButton> {
             Ok(AsciiButton {
                 label,
@@ -48,7 +52,7 @@ impl Menu {
             })
         };
         Ok(Self {
-            title: Banner::new(&font, "GLYPHWAVE", true)?,
+            title: Banner::new(&menu_font()?, "GlyphWave", false)?,
             list: AsciiList {
                 buttons: [
                     button("START LISTENING")?,
@@ -60,54 +64,37 @@ impl Menu {
         })
     }
     fn layout(&self, cols: usize, rows: usize) -> Layout {
-        let large = cols >= 60 && cols >= self.list.buttons[0].art.width + 12 && rows >= 25;
-        let large_title = cols >= self.title.width + 4 && rows >= 32;
+        let left = (cols / 24).clamp(1, 7).min(cols.saturating_sub(1));
+        let title_y = if rows >= 24 { 3 } else { 1 };
+        let large_title = cols >= self.title.width + 2 * left && rows >= 22;
+        let large = cols >= self.list.buttons[0].art.width + 2 * left + 8 && rows >= 26;
         let compact = rows < 16;
         let stride = if compact {
             1
-        } else if large && rows >= 36 {
-            6
-        } else if large || rows >= 32 {
-            5
-        } else if rows >= 22 {
+        } else if large {
             4
         } else {
             3
         };
-        let menu_h = 2 * stride
-            + if compact {
-                1
-            } else if large {
-                4
-            } else {
-                3
-            };
-        let above = if large_title {
-            10
-        } else if rows >= 16 {
-            4
-        } else if rows >= 9 {
-            2
-        } else {
-            0
-        };
-        let below = if rows >= 22 {
+        let height = if compact { 1 } else { 3 };
+        let footer = if rows >= 22 {
             5
         } else if rows >= 9 {
             3
         } else {
             0
         };
-        let top = rows.saturating_sub(above + menu_h + below) / 2;
+        let top = rows.saturating_sub(2 * stride + height + footer);
         let buttons = std::array::from_fn(|i| {
-            self.list.buttons[i].bounds(cols, top + above + i * stride, large, compact)
+            self.list.buttons[i].bounds(left, cols, top + i * stride, large, compact)
         });
         Layout {
+            left,
+            title_y,
             large_title,
             large,
-            title_y: top,
             buttons,
-            status: top + above + menu_h + if rows >= 22 { 2 } else { 1 },
+            status: rows.saturating_sub(if rows >= 22 { 3 } else { 2 }),
         }
     }
     pub fn key(&mut self, key: KeyCode) -> Option<Action> {
@@ -132,19 +119,11 @@ impl Menu {
     pub fn draw(&self, ui: &mut GridLayer, t: f64) {
         let (w, h) = (ui.cols, ui.rows);
         let layout = self.layout(w, h);
+        let x = layout.left;
         if layout.large_title {
-            self.draw_title(ui, layout.title_y);
+            self.draw_title(ui, x, layout.title_y);
         } else if h >= 9 {
-            centered(
-                ui,
-                layout.title_y,
-                if w >= 22 {
-                    "G L Y P H W A V E"
-                } else {
-                    "GLYPHWAVE"
-                },
-                WHITE,
-            );
+            ui.text(x, layout.title_y, "GlyphWave", WHITE, CLEAR);
         }
         for (i, button) in self.list.buttons.iter().enumerate() {
             button.draw(
@@ -161,19 +140,20 @@ impl Menu {
             "○ Nothing playing yet"
         };
         if h >= 9 {
-            centered(ui, layout.status, status, DIM);
+            ui.text(x, layout.status, status, DIM, [7, 12, 25, 235]);
         }
-        if w >= 58 && h > layout.status + 4 {
-            centered(
-                ui,
-                h - 3,
-                "↑ ↓  Move      Enter  Select      1 2 3  Shortcuts",
+        if w >= 126 && h >= 22 {
+            let hint = "↑ ↓  Move    Enter  Select    1 2 3  Shortcuts";
+            ui.text(
+                w - x - hint.chars().count(),
+                layout.status,
+                hint,
                 DIM,
+                CLEAR,
             );
         }
     }
-    fn draw_title(&self, ui: &mut GridLayer, y: usize) {
-        let left = (ui.cols - self.title.width) / 2;
+    fn draw_title(&self, ui: &mut GridLayer, left: usize, y: usize) {
         for (row, line) in self.title.lines.iter().enumerate() {
             for (col, c) in line.chars().enumerate() {
                 if c == ' ' {
@@ -187,7 +167,6 @@ impl Menu {
                     255,
                 ];
                 let i = (y + row) * ui.cols + left + col;
-                ui.cells[i + ui.cols + 1] = Cell::new('░', [70, 102, 156, 255], CLEAR);
                 ui.cells[i] = Cell::new(c, ink, CLEAR);
             }
         }
@@ -214,12 +193,19 @@ mod tests {
             }
             for (i, r) in layout.buttons.iter().enumerate() {
                 assert_eq!(
-                    menu.point(&grid.ui, ((w / 2) as f32, r.y as f32 + 0.5)),
+                    menu.point(&grid.ui, ((r.x + r.width / 2) as f32, r.y as f32 + 0.5)),
                     Some(ITEMS[i])
                 );
                 assert_eq!(menu.key(KeyCode::Enter), Some(ITEMS[i]));
             }
             assert_eq!(menu.point(&grid.ui, (0., 0.)), None);
+            assert!(layout.left < w / 4 && layout.title_y < h / 3);
+            assert!(
+                layout
+                    .buttons
+                    .iter()
+                    .all(|r| r.x == layout.left && r.y >= h / 3 && r.y + r.height <= layout.status)
+            );
         }
     }
     #[test]
