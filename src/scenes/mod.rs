@@ -69,3 +69,7 @@ pub const REGISTRY: &[SceneEntry] = &[SceneEntry {
 pub fn create(id: &str) -> Option<Box<dyn Scene>> {
     REGISTRY.iter().find(|s| s.id == id).map(|s| (s.create)())
 }
+
+pub fn stage_field() -> Box<dyn Scene> {
+    Box::new(menu_field::Field::stage())
+}

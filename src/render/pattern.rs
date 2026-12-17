@@ -24,7 +24,7 @@ fn blend(a: Color, b: Color, t: f32) -> Color {
 
 // Each column samples three moving waves. Time is independent of the
 // number of updates and all glyph choices are deterministic at a given t.
-fn waves(layer: &mut GridLayer, top: usize, height: usize, t: f32) {
+pub fn waves(layer: &mut GridLayer, top: usize, height: usize, t: f32) {
     let w = layer.cols;
     for x in 0..w {
         let u = x as f32 / w as f32;

@@ -15,34 +15,55 @@ use std::{
 use tokio::sync::{Notify, mpsc, watch};
 
 #[derive(Clone, Debug, PartialEq)]
-struct TrackInfo {
+pub(crate) struct TrackInfo {
     source: String,
-    title: String,
-    artist: String,
+    pub title: String,
+    pub artist: String,
     album: String,
-    duration: f64,
+    pub duration: f64,
     embedded_lrc: Option<&'static str>,
+}
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Controls {
+    pub previous: bool,
+    pub toggle: bool,
+    pub next: bool,
+    pub seek: Option<(f64, f64)>,
+}
+impl Controls {
+    fn allows(self, cmd: Command) -> bool {
+        match cmd {
+            Command::PlayPause => self.toggle,
+            Command::Next => self.next,
+            Command::Previous => self.previous,
+            Command::SeekTo(p) => self.seek.is_some_and(|(a, b)| (a..=b).contains(&p)),
+        }
+    }
 }
 #[derive(Clone)]
 struct Report {
     track: TrackInfo,
     state: PlaybackState,
+    controls: Controls,
 }
 
-#[derive(Clone, Copy)]
-enum Command {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Command {
     PlayPause,
     Next,
     Previous,
     SeekTo(f64),
 }
 
-enum Request {
+struct Request(u64, Operation);
+enum Operation {
     Control(Command),
     Offset(i32),
 }
 #[derive(Clone, Default)]
 struct Feed {
+    generation: u64,
+    rejected: u64,
     report: Option<Report>,
     offset: i32,
     unavailable: bool,
@@ -93,13 +114,18 @@ async fn watch_player(
     let mut active = None;
     let mut offset = 0;
     let mut failures = 0;
+    let mut generation = 0;
+    let mut rejected = 0;
+    let mut controls = Controls::default();
     loop {
         let sample = tokio::time::timeout(Duration::from_millis(750), player.snapshot()).await;
         match sample {
             Ok(Ok(report)) => {
                 failures = 0;
+                controls = report.as_ref().map(|r| r.controls).unwrap_or_default();
                 let track = report.as_ref().map(|r| &r.track);
                 if active.as_ref() != track {
+                    generation += 1;
                     active = track.cloned();
                     offset = track
                         .and_then(offset_path)
@@ -111,6 +137,8 @@ async fn watch_player(
                 if tx
                     .send(Feed {
                         report,
+                        generation,
+                        rejected,
                         offset,
                         unavailable: false,
                     })
@@ -129,7 +157,13 @@ async fn watch_player(
                     }
                 }
                 if failures >= 3 {
+                    if active.take().is_some() {
+                        generation += 1;
+                    }
+                    controls = Controls::default();
                     tx.send_replace(Feed {
+                        generation,
+                        rejected,
                         unavailable: true,
                         ..Default::default()
                     });
@@ -140,13 +174,22 @@ async fn watch_player(
         tokio::select! {
             _=tokio::time::sleep(Duration::from_millis(delay))=>{},
             _=wake.notified()=>{},
-            request=commands.recv()=>match request{
-                None=>break,
-                Some(Request::Control(cmd))=>if let Err(error)=player.command(cmd).await{tracing::warn!(%error,"Playback command failed");},
-                Some(Request::Offset(delta))=>if let Some(track)=&active{
-                    offset=(offset+delta).clamp(-2000,2000);
-                    if let Err(error)=save_offset(track,offset){tracing::warn!(%error,"Cannot save lyric offset");}
-                },
+            request=commands.recv()=>{
+                let Some(Request(id,op))=request else {break};
+                if id!=generation || failures>0 {rejected+=1;continue;}
+                match op {
+                    Operation::Control(cmd)=>{
+                        if !controls.allows(cmd) {rejected+=1;continue;}
+                        match tokio::time::timeout(Duration::from_secs(2),player.command(cmd)).await {
+                            Ok(Ok(()))=>tracing::debug!(?cmd,"Playback command accepted"),
+                            result=>{rejected+=1;tracing::warn!(?cmd,?result,"Playback command failed");}
+                        }
+                    }
+                    Operation::Offset(delta)=>if let Some(track)=&active{
+                        offset=(offset+delta).clamp(-2000,2000);
+                        if let Err(error)=save_offset(track,offset){tracing::warn!(%error,"Cannot save lyric offset");}
+                    },
+                }
             }
         }
     }
@@ -158,7 +201,6 @@ pub struct Media {
     commands: mpsc::Sender<Request>,
     current: Feed,
     clock: SyncClock,
-    mock: bool,
     trace: bool,
     global_ms: i32,
 }
@@ -194,7 +236,6 @@ impl Media {
             commands,
             current: Feed::default(),
             clock: SyncClock::default(),
-            mock,
             trace,
             global_ms: global_ms.clamp(-2000, 2000),
         })
@@ -224,23 +265,54 @@ impl Media {
             .is_some_and(|r| r.state.playing)
     }
     pub fn song_time(&self) -> Option<f64> {
-        self.current.report.as_ref().map(|_| {
-            (self.clock.now() + f64::from(self.current.offset + self.global_ms) / 1000.).max(0.)
-        })
+        self.current
+            .report
+            .as_ref()
+            .map(|_| self.preview_time(self.clock.now()))
     }
-    pub fn key(&self, key: winit::keyboard::KeyCode) {
-        use winit::keyboard::KeyCode::*;
-        let request = match key {
-            BracketLeft => Request::Offset(-50),
-            BracketRight => Request::Offset(50),
-            Space if self.mock => Request::Control(Command::PlayPause),
-            KeyN if self.mock => Request::Control(Command::Next),
-            KeyP if self.mock => Request::Control(Command::Previous),
-            ArrowLeft if self.mock => Request::Control(Command::SeekTo(self.clock.now() - 5.)),
-            ArrowRight if self.mock => Request::Control(Command::SeekTo(self.clock.now() + 5.)),
-            _ => return,
-        };
-        let _ = self.commands.try_send(request);
+    pub fn track(&self) -> Option<&TrackInfo> {
+        self.current.report.as_ref().map(|r| &r.track)
+    }
+    pub fn generation(&self) -> u64 {
+        self.current.generation
+    }
+    pub fn rejected(&self) -> u64 {
+        self.current.rejected
+    }
+    pub fn offset(&self) -> i32 {
+        self.current.offset
+    }
+    pub fn position(&self) -> f64 {
+        let pos = self.clock.now();
+        match self.track() {
+            Some(tr) if tr.duration > 0. => pos.min(tr.duration),
+            Some(_) => pos,
+            None => 0.,
+        }
+    }
+    pub fn preview_time(&self, position: f64) -> f64 {
+        (position + f64::from(self.current.offset + self.global_ms) / 1000.).max(0.)
+    }
+    pub fn controls(&self) -> Controls {
+        self.current
+            .report
+            .as_ref()
+            .map(|r| r.controls)
+            .unwrap_or_default()
+    }
+    pub fn send(&self, cmd: Command) -> bool {
+        self.controls().allows(cmd)
+            && self
+                .commands
+                .try_send(Request(self.generation(), Operation::Control(cmd)))
+                .is_ok()
+    }
+    pub fn adjust_offset(&self, delta: i32) -> bool {
+        self.track().is_some()
+            && self
+                .commands
+                .try_send(Request(self.generation(), Operation::Offset(delta)))
+                .is_ok()
     }
     pub fn status(&self, width: usize) -> String {
         let Some(r) = &self.current.report else {
@@ -289,7 +361,7 @@ impl Media {
         text
     }
 }
-fn timestamp(seconds: f64) -> String {
+pub fn timestamp(seconds: f64) -> String {
     let s = seconds as u64;
     format!("{}:{:02}", s / 60, s % 60)
 }
@@ -309,14 +381,13 @@ mod tests {
             commands,
             current: Feed::default(),
             clock: SyncClock::default(),
-            mock: true,
             trace: false,
             global_ms: -300,
         };
         tx.send_replace(Feed {
             report: mock.snapshot().await.unwrap(),
             offset: 50,
-            unavailable: false,
+            ..Default::default()
         });
         media.poll();
         assert_eq!(media.song_time(), Some(19.75));
@@ -344,7 +415,7 @@ mod tests {
         feed.changed().await.unwrap();
         assert!(feed.borrow().report.as_ref().unwrap().state.playing);
         commands
-            .send(Request::Control(Command::PlayPause))
+            .send(Request(1, Operation::Control(Command::PlayPause)))
             .await
             .unwrap();
         tokio::time::timeout(
@@ -356,5 +427,78 @@ mod tests {
         .unwrap();
         drop(commands);
         task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn scrub_previews_then_sends_once_and_rejects_unsupported_controls() {
+        use crate::{render::grid::Grid, ui::dock::Dock};
+        use winit::keyboard::KeyCode;
+        let mut player = mock::Mock::new();
+        player.command(Command::PlayPause).await.unwrap();
+        player.command(Command::SeekTo(5.)).await.unwrap();
+        let mut report = player.snapshot().await.unwrap().unwrap();
+        let (tx, feed) = watch::channel(Feed::default());
+        let (commands, mut rx) = mpsc::channel(8);
+        let mut media = Media {
+            feed,
+            commands,
+            current: Feed::default(),
+            clock: SyncClock::default(),
+            trace: false,
+            global_ms: 200,
+        };
+        let mut dock = Dock::default();
+        let ui = Grid::new(150, 45).ui;
+        tx.send_replace(Feed {
+            report: Some(report.clone()),
+            generation: 1,
+            ..Default::default()
+        });
+        dock.poll(&mut media, 0.);
+        dock.press(&ui, &media, (30., 43.), 0.);
+        dock.motion(&ui, &media, (54., 12.), 1.);
+        assert_eq!(dock.song_time(&media), Some(90.2));
+        assert_eq!(media.position(), 5.);
+        assert!(rx.try_recv().is_err());
+        dock.release(&media, 2.);
+        dock.release(&media, 3.);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Request(1, Operation::Control(Command::SeekTo(90.))))
+        ));
+        assert!(rx.try_recv().is_err());
+        dock.press(&ui, &media, (60., 43.), 4.);
+        report.controls = Controls::default();
+        tx.send_replace(Feed {
+            report: Some(report),
+            generation: 2,
+            ..Default::default()
+        });
+        dock.poll(&mut media, 5.);
+        dock.release(&media, 6.);
+        for key in [
+            KeyCode::KeyP,
+            KeyCode::Space,
+            KeyCode::KeyN,
+            KeyCode::ArrowRight,
+        ] {
+            dock.key(&media, key, false, 6.);
+        }
+        for x in [5., 11., 17., 55.] {
+            dock.press(&ui, &media, (x, 43.), 7.);
+            dock.release(&media, 8.);
+        }
+        assert!(rx.try_recv().is_err());
+        dock.key(&media, KeyCode::BracketRight, false, 9.);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Request(2, Operation::Offset(100)))
+        ));
+        for w in 1..160 {
+            for h in [1, 3, 5, 10, 20] {
+                let mut layer = Grid::new(w, h).ui;
+                dock.draw(&mut layer, &media, Some((5., h as f32 - 1.)), 10.);
+            }
+        }
     }
 }

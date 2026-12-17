@@ -2,7 +2,36 @@ use anyhow::{Result, ensure};
 use fontdue::Font;
 
 const FONT: &[u8] = include_bytes!("../../assets/fonts/JetBrainsMono-Regular.ttf");
-pub const EXTRA: &str = "·•●○◆◇★☆✦←↑→↓";
+pub const EXTRA: &str = "·•●○◆◇★☆✦←↑→↓—";
+// Each transport symbol spans two adjacent character cells.
+#[derive(Clone, Copy)]
+pub enum Icon {
+    Previous,
+    Play,
+    Pause,
+    Next,
+    Settings,
+}
+impl Icon {
+    pub fn first(self) -> u16 {
+        256 + EXTRA.chars().count() as u16 + 2 * self as u16
+    }
+    fn ink(self, x: f32, y: f32) -> bool {
+        match self {
+            Self::Previous => Self::Next.ink(-x, y),
+            Self::Next => {
+                (x >= -0.76 && y.abs() < (0.38 - x) * 0.62)
+                    || ((0.45..0.75).contains(&x) && y.abs() < 0.7)
+            }
+            Self::Pause => (0.16..0.62).contains(&x.abs()) && y.abs() < 0.74,
+            Self::Play => x >= -0.56 && y.abs() < (0.84 - x) * 0.56,
+            Self::Settings => {
+                let r = x.hypot(y);
+                r >= 0.29 && (r < 0.66 || (r < 0.87 && (8. * x.atan2(y)).cos() > 0.))
+            }
+        }
+    }
+}
 const COLUMNS: usize = 32;
 
 pub fn glyph(c: char) -> u16 {
@@ -29,7 +58,7 @@ impl Atlas {
         let w = font.metrics('M', px).advance_width.round() as usize;
         let h = (px * 1.15).round() as usize;
         let stride = w * COLUMNS;
-        let rows = (256 + EXTRA.chars().count()).div_ceil(COLUMNS);
+        let rows = (Icon::Settings.first() as usize + 2).div_ceil(COLUMNS);
         let mut pixels = vec![0; stride * rows * h];
         let baseline = (h as i32 + font.metrics('H', px).height as i32) / 2;
         for c in (' '..='~').chain('─'..='▟').chain(EXTRA.chars()) {
@@ -52,6 +81,29 @@ impl Atlas {
                         pixels[offset + top as usize * stride + left as usize] =
                             bitmap[y * m.width + x];
                     }
+                }
+            }
+        }
+        for icon in [
+            Icon::Previous,
+            Icon::Play,
+            Icon::Pause,
+            Icon::Next,
+            Icon::Settings,
+        ] {
+            let id = icon.first() as usize;
+            let start = id / COLUMNS * h * stride + id % COLUMNS * w;
+            for y in 0..h {
+                for x in 0..2 * w {
+                    let mut hits = 0;
+                    for dy in 0..4 {
+                        for dx in 0..4 {
+                            let u = ((4 * x + dx) as f32 + 0.5) / (4 * w) as f32 - 1.;
+                            let v = ((4 * y + dy) as f32 + 0.5 - 2. * h as f32) / (4 * w) as f32;
+                            hits += i32::from(icon.ink(u, v));
+                        }
+                    }
+                    pixels[start + y * stride + x] = (255 * hits / 16) as u8;
                 }
             }
         }

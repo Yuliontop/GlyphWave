@@ -29,3 +29,11 @@
 - Prefer the current playing session, then another playing session, then a paused one. Allow an explicit source ID for isolated testing. Wake on session changes and check every 300 ms for metadata, position or state changes.
 - Convert the Windows position timestamp to a monotonic anchor. Snap on new tracks, pauses and seeks larger than 400 ms. Ease smaller corrections over 250 ms. Persist track-specific lyric offsets separately from the displayed playhead.
 - Keep test playback controls restricted to mock mode until Phase 4. The [checkpoint notes](CHECKPOINT-3.md) include the measured timing and the player-dependent seek limitation.
+
+## Phase 4
+
+- Keep the menu unchanged. Use a second instance of Field for the Stage, with a wider, dimmer band and no menu cursor trails. The existing wave pattern supplies a second temporary background so both cycling shortcuts work before the scene library arrives.
+- Draw the five transport and settings symbols as pairs of atlas cells. The same layout drives rendering and input, with three rows of clickable area even at the smallest supported grid. At narrow widths prioritize the transport, time and title over the artist.
+- Check the selected Windows session's capabilities before enabling a control. Check again in the media worker, which rejects requests from older track generations. Use separate play or pause commands when the player lacks a toggle.
+- On drag, preview the prospective time locally, applying lyric offsets only to the scene clock. Send one absolute seek on release. When Windows acknowledges a seek but repeats an identical timeline, extrapolate from the accepted target until it publishes a fresh timestamp or position. External seeks still depend on updates from the player.
+- The gear and S open the existing Settings placeholder. Set `auto_hide_dock = true` in the TOML file to enable the four-second timeout. The default keeps the dock visible.

@@ -32,6 +32,7 @@ pub async fn run(tx: watch::Sender<Feed>, rx: mpsc::Receiver<Request>) -> Result
             manager,
             subscriptions: None,
             active: None,
+            timeline: None,
         },
         tx,
         rx,
@@ -44,6 +45,40 @@ struct Windows {
     source: Option<String>,
     subscriptions: Option<(i64, i64)>,
     active: Option<Session>,
+    timeline: Option<Published>,
+}
+
+// Some controls acknowledge a seek before publishing a new timeline.
+// Only extrapolate across identical OS samples for this particular track.
+struct Published {
+    stamp: i128,
+    raw: i64,
+    track: TrackInfo,
+    state: PlaybackState,
+    predicting: bool,
+}
+impl Published {
+    fn reconcile(&mut self, last: &Self) {
+        if self.stamp != last.stamp
+            || self.raw != last.raw
+            || self.track.source != last.track.source
+        {
+            return;
+        }
+        if self.track.title != last.track.title || self.track.artist != last.track.artist {
+            // New metadata can arrive while the previous timeline is still cached.
+            self.state.position = 0.;
+            self.predicting = true;
+        } else if last.predicting {
+            self.state.position = last.state.position_at(self.state.at);
+            self.predicting = true;
+        }
+    }
+    fn seek(&mut self, position: f64) {
+        self.state.position = position;
+        self.state.at = Instant::now();
+        self.predicting = true;
+    }
 }
 impl Drop for Windows {
     fn drop(&mut self) {
@@ -128,8 +163,10 @@ impl NowPlaying for Windows {
         Ok(())
     }
     async fn snapshot(&mut self) -> Result<Option<Report>> {
-        self.active = self.choose()?;
-        let Some(s) = &self.active else {
+        let session = self.choose()?;
+        let Some(s) = &session else {
+            self.active = None;
+            self.timeline = None;
             return Ok(None);
         };
         let props = s.TryGetMediaPropertiesAsync()?.await?;
@@ -143,7 +180,27 @@ impl NowPlaying for Windows {
         };
         let timeline = s.GetTimelineProperties()?;
         let duration = timeline.EndTime()?.ticks().max(0) as f64 / 1e7;
-        let mut position = timeline.Position()?.ticks().max(0) as f64 / 1e7;
+        let buttons = info.Controls()?;
+        let min = timeline.MinSeekTime()?.ticks().max(0) as f64 / 1e7;
+        let max = timeline.MaxSeekTime()?.ticks() as f64 / 1e7;
+        let max = if max > 0. {
+            max.min(duration)
+        } else {
+            duration
+        };
+        let controls = Controls {
+            previous: buttons.IsPreviousEnabled()?,
+            next: buttons.IsNextEnabled()?,
+            toggle: buttons.IsPlayPauseToggleEnabled()?
+                || if playing {
+                    buttons.IsPauseEnabled()?
+                } else {
+                    buttons.IsPlayEnabled()?
+                },
+            seek: (buttons.IsPlaybackPositionEnabled()? && max > min).then_some((min, max)),
+        };
+        let raw = timeline.Position()?.ticks();
+        let mut position = raw.max(0) as f64 / 1e7;
         let stamp = timeline.LastUpdatedTime()?;
         let at = Instant::now();
         // The OS returns the position at LastUpdatedTime, not necessarily at read time.
@@ -165,20 +222,43 @@ impl NowPlaying for Windows {
             duration,
             embedded_lrc: None,
         };
-        Ok(Some(Report {
-            track,
+        let mut sample = Published {
+            stamp: stamp.unix_nanos(),
+            raw,
+            track: track.clone(),
             state: PlaybackState {
                 position,
                 at,
                 playing,
                 rate,
             },
+            predicting: false,
+        };
+        if let Some(last) = &self.timeline {
+            sample.reconcile(last);
+        }
+        let state = sample.state;
+        self.timeline = Some(sample);
+        self.active = session;
+        Ok(Some(Report {
+            track,
+            controls,
+            state,
         }))
     }
     async fn command(&mut self, cmd: Command) -> Result<()> {
         let s = self.active.as_ref().context("No active session")?;
         let accepted = match cmd {
-            Command::PlayPause => s.TryTogglePlayPauseAsync()?.await?,
+            Command::PlayPause => {
+                let info = s.GetPlaybackInfo()?;
+                if info.Controls()?.IsPlayPauseToggleEnabled()? {
+                    s.TryTogglePlayPauseAsync()?.await?
+                } else if info.PlaybackStatus()? == Status::Playing {
+                    s.TryPauseAsync()?.await?
+                } else {
+                    s.TryPlayAsync()?.await?
+                }
+            }
             Command::Next => s.TrySkipNextAsync()?.await?,
             Command::Previous => s.TrySkipPreviousAsync()?.await?,
             Command::SeekTo(pos) => {
@@ -187,6 +267,47 @@ impl NowPlaying for Windows {
             }
         };
         anyhow::ensure!(accepted, "Player declined command");
+        if let Command::SeekTo(pos) = cmd
+            && let Some(last) = &mut self.timeline
+        {
+            last.seek(pos);
+        }
         Ok(())
     }
+}
+#[test]
+fn accepted_seek_holds_only_until_a_fresh_timeline() {
+    let sample = || Published {
+        stamp: 123,
+        raw: 0,
+        track: TrackInfo {
+            source: "test".into(),
+            title: "one".into(),
+            artist: String::new(),
+            album: String::new(),
+            duration: 180.,
+            embedded_lrc: None,
+        },
+        state: PlaybackState {
+            at: Instant::now(),
+            position: 3.,
+            playing: true,
+            rate: 1.,
+        },
+        predicting: false,
+    };
+    let mut prev = sample();
+    prev.seek(42.);
+    let mut delayed = sample();
+    delayed.state.at = prev.state.at + Duration::from_secs(1);
+    delayed.reconcile(&prev);
+    assert_eq!(delayed.state.position, 43.);
+    let mut fresh = sample();
+    fresh.stamp += 1;
+    fresh.reconcile(&delayed);
+    assert_eq!(fresh.state.position, 3.);
+    let mut changed = sample();
+    changed.track.title = "two".into();
+    changed.reconcile(&delayed);
+    assert_eq!(changed.state.position, 0.);
 }

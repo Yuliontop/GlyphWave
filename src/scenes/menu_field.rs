@@ -20,11 +20,18 @@ pub struct Field {
     last_point: Option<(Point, f64)>,
     last_input: f64,
     time: f64,
+    stage: bool,
     pulse: f32,
     motion: f32,
 }
 
 impl Field {
+    pub fn stage() -> Self {
+        Self {
+            stage: true,
+            ..Default::default()
+        }
+    }
     fn stroke(&mut self, from: Point, to: Point, speed: f32, t: f64) {
         let dx = to.0 - from.0;
         let dy = to.1 - from.1;
@@ -127,7 +134,7 @@ impl Scene for Field {
                 sy -= wave * (y - cy) / d.max(1.) * 2.;
             }
             let (u, v) = (sx / w as f32, sy / h as f32);
-            let side = u;
+            let side = if self.stage { 1. } else { u };
             let n = self.noise.get([
                 u as f64 * 5.3,
                 v as f64 * 3.5,
@@ -136,7 +143,12 @@ impl Scene for Field {
             let dist = (v - 0.5 - self.crests[col] - 0.48 * n).abs();
             let strand = (1. - dist * 3.6).max(0.);
             let mask = (side * 1.55 + (0.5 - (v - 0.5).abs()) * 0.7 - 0.31).clamp(0., 1.);
-            let base = ((0.34 + 1.85 * n + strand * 0.55 + self.pulse) * mask).clamp(0., 1.);
+            let base = if self.stage {
+                let ribbon = (1. - (v - 0.47 - self.crests[col] - 0.19 * n).abs() * 3.9).max(0.);
+                (ribbon * (0.9 + 0.5 * n) + 0.14 + 0.63 * n).clamp(0., 1.)
+            } else {
+                ((0.34 + 1.85 * n + strand * 0.55 + self.pulse) * mask).clamp(0., 1.)
+            };
             let density = (base + glow * 0.84).clamp(0., 1.);
             let amount = (base * base * 0.86 + glow).min(1.);
             let violet = ((u - 0.4) * 1.65 + 0.18 * n).clamp(0., 1.);

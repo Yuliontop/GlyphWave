@@ -44,6 +44,12 @@ impl NowPlaying for Mock {
         }
         let (name, duration, lrc) = SONGS[self.index];
         Ok(Some(Report {
+            controls: Controls {
+                previous: true,
+                next: true,
+                toggle: true,
+                seek: Some((0., duration)),
+            },
             track: TrackInfo {
                 source: "Mock".into(),
                 title: name.into(),

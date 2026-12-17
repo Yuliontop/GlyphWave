@@ -57,6 +57,8 @@ impl Navigation {
 
 struct Interface {
     menu: Menu,
+    dock: ui::dock::Dock,
+    stage: Box<dyn Scene>,
     media: Option<crate::media::Media>,
     nav: Navigation,
     field: Box<dyn Scene>,
@@ -69,6 +71,8 @@ impl Interface {
     fn new(media: Option<crate::media::Media>) -> Result<Self> {
         Ok(Self {
             menu: Menu::new()?,
+            dock: Default::default(),
+            stage: scenes::stage_field(),
             media,
             nav: Navigation::default(),
             field: scenes::create("field").expect("Field is built in"),
@@ -81,7 +85,11 @@ impl Interface {
     fn hit(&mut self, grid: &Grid, point: Point) -> Option<Action> {
         match self.nav.screen {
             Screen::Menu => self.menu.point(&grid.ui, point),
-            screen => ui::hit(screen, grid.ui.cols, point),
+            Screen::Settings => ui::back(grid.ui.cols)
+                .0
+                .contains(point)
+                .then_some(Action::Back),
+            Screen::Stage => None,
         }
     }
     fn key(&mut self, key: KeyCode) -> Option<Action> {
@@ -93,6 +101,8 @@ impl Interface {
         }
     }
     fn activate(&mut self, events: &ActiveEventLoop, action: Action) {
+        self.dock.cancel();
+        self.dock.wake(self.last);
         if self.nav.apply(action) {
             events.exit();
         }
@@ -109,34 +119,43 @@ impl Interface {
         };
         self.previous = self.cursor;
         self.last = t;
-        if self.nav.screen == Screen::Menu {
-            self.field.update(&mut SceneCtx {
+        if self.nav.screen != Screen::Settings {
+            let stage = self.nav.screen == Screen::Stage;
+            let mut ctx = SceneCtx {
                 t,
                 dt,
                 cols: grid.ui.cols as u16,
                 rows: grid.ui.rows as u16,
                 cursor: self.cursor,
                 cursor_velocity: velocity,
-                song_time: self.media.as_ref().and_then(|m| m.song_time()),
+                song_time: self.media.as_ref().and_then(|m| self.dock.song_time(m)),
                 intensity: 0.,
                 reduce_motion: false,
                 rng: &mut self.rng,
-            });
-            self.field.draw(&mut grid.background);
-            self.menu.draw(&mut grid.ui, t, self.media.as_ref());
+            };
+            if stage && let Some(media) = &self.media {
+                if self.dock.waves {
+                    pattern::waves(&mut grid.background, 0, grid.ui.rows, t as f32 * 0.55);
+                } else {
+                    self.stage.update(&mut ctx);
+                    self.stage.draw(&mut grid.background);
+                }
+                for cell in &mut grid.background.cells {
+                    for channel in &mut cell.fg[..3] {
+                        *channel = (*channel as u16 * 3 / 5) as u8;
+                    }
+                }
+                self.dock.draw(&mut grid.ui, media, self.cursor, t);
+            } else {
+                self.field.update(&mut ctx);
+                self.field.draw(&mut grid.background);
+                self.menu.draw(&mut grid.ui, t, self.media.as_ref());
+            }
         } else {
             grid.background
                 .cells
                 .fill(Cell::new(' ', [0; 4], [7, 12, 25, 255]));
-            ui::placeholder(&mut grid.ui, self.nav.screen, self.cursor);
-            if self.nav.screen == Screen::Stage
-                && grid.ui.rows >= 10
-                && let Some(media) = &self.media
-            {
-                let status = media.status(grid.ui.cols);
-                let y = grid.ui.rows / 2 + 2;
-                crate::ui::widgets::centered(&mut grid.ui, y, &status, crate::ui::widgets::MINT);
-            }
+            ui::placeholder(&mut grid.ui, self.cursor);
         }
     }
 }
@@ -183,8 +202,10 @@ impl App {
                 settings.lyric_offset_ms,
             )?)
         };
+        let mut ui = Interface::new(media)?;
+        ui.dock.auto_hide = settings.auto_hide_dock;
         Ok(Self {
-            ui: Interface::new(media)?,
+            ui,
             pattern,
             shift: false,
             pending: None,
@@ -229,10 +250,11 @@ impl App {
         {
             gpu.change_atlas(atlas?);
             self.ui.cursor = None;
+            self.ui.dock.cancel();
             self.pending = None;
         }
         if let Some(media) = &mut self.ui.media {
-            media.poll();
+            self.ui.dock.poll(media, self.start.elapsed().as_secs_f64());
         }
         let limit = effective_limit(
             self.settings.fps,
@@ -283,6 +305,7 @@ impl ApplicationHandler for App {
                 self.hidden = size.width == 0 || size.height == 0;
                 gpu.resize(size);
                 self.ui.cursor = None;
+                self.ui.dock.cancel();
                 self.pacer = Pacer::new();
                 gpu.window.request_redraw();
             }
@@ -291,6 +314,9 @@ impl ApplicationHandler for App {
                 self.pacer = Pacer::new();
             }
             WindowEvent::Focused(focused) => {
+                if !focused {
+                    self.ui.dock.cancel();
+                }
                 self.focused = focused;
                 self.pacer = Pacer::new();
             }
@@ -304,7 +330,15 @@ impl ApplicationHandler for App {
                         .field
                         .pointer_moved(at, self.start.elapsed().as_secs_f64());
                 }
-                let hover = self.ui.hit(&gpu.grid, at).is_some();
+                let hover = if self.ui.nav.screen == Screen::Stage
+                    && let Some(m) = &self.ui.media
+                {
+                    self.ui
+                        .dock
+                        .motion(&gpu.grid.ui, m, at, self.start.elapsed().as_secs_f64())
+                } else {
+                    self.ui.hit(&gpu.grid, at).is_some()
+                };
                 gpu.window.set_cursor(if hover {
                     winit::window::CursorIcon::Pointer
                 } else {
@@ -312,12 +346,24 @@ impl ApplicationHandler for App {
                 });
             }
             WindowEvent::MouseInput {
-                state: ElementState::Pressed,
+                state,
                 button: MouseButton::Left,
                 ..
             } if !self.pattern => {
-                if let Some(at) = self.ui.cursor {
-                    if let Some(action) = self.ui.hit(&gpu.grid, at) {
+                let t = self.start.elapsed().as_secs_f64();
+                if state == ElementState::Released {
+                    if let Some(m) = &self.ui.media {
+                        self.ui.dock.release(m, t);
+                    }
+                } else if let Some(at) = self.ui.cursor {
+                    let action = if self.ui.nav.screen == Screen::Stage
+                        && let Some(m) = &self.ui.media
+                    {
+                        self.ui.dock.press(&gpu.grid.ui, m, at, t)
+                    } else {
+                        self.ui.hit(&gpu.grid, at)
+                    };
+                    if let Some(action) = action {
                         self.ui.activate(events, action);
                         gpu.window.set_cursor(winit::window::CursorIcon::Default);
                     } else if self.ui.nav.screen == Screen::Menu {
@@ -342,7 +388,17 @@ impl ApplicationHandler for App {
                 if self.ui.nav.screen == Screen::Stage
                     && let Some(m) = &self.ui.media
                 {
-                    m.key(key);
+                    self.ui
+                        .dock
+                        .key(m, key, self.shift, self.start.elapsed().as_secs_f64());
+                    if matches!(key, KeyF | F11) {
+                        let fullscreen = gpu
+                            .window
+                            .fullscreen()
+                            .is_none()
+                            .then_some(winit::window::Fullscreen::Borderless(None));
+                        gpu.window.set_fullscreen(fullscreen);
+                    }
                 }
                 let fps_key = self.pattern || self.shift;
                 match key {
