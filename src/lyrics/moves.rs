@@ -57,13 +57,6 @@ impl Options {
     pub fn entrance(self, kind: Enter) -> Enter {
         if self.reduce_motion { Enter::Ink } else { kind }
     }
-    pub fn shake(self, age: f64) -> i32 {
-        if self.style != Style::Wild || self.reduce_motion || !(0.0..0.2).contains(&age) {
-            return 0;
-        }
-        let amp = 3.;
-        (amp * (age * 91.).sin() * (1. - age / 0.2)).round() as i32
-    }
     pub fn flash(self, age: f64) -> f32 {
         if self.reduce_motion || self.style == Style::Calm || !(0.0..0.04).contains(&age) {
             return 1.;
@@ -207,7 +200,7 @@ impl Motion {
 mod tests {
     use super::*;
     #[test]
-    fn flash_shake_and_slam_limits() {
+    fn flash_and_slam_limits() {
         let mut o = Options {
             style: Style::Cinematic,
             reduce_motion: false,
@@ -216,13 +209,8 @@ mod tests {
         assert_eq!(slam_scale(-0.08), 1.3);
         assert_eq!(slam_scale(0.), 1.);
         assert!(o.flash(0.) <= 1.30 && o.flash(0.05) == 1.);
-        assert_eq!(o.shake(0.012), 0);
-        o.style = Style::Wild;
-        assert_ne!(o.shake(0.012), 0);
-        assert_eq!(o.shake(0.21), 0);
         o.reduce_motion = true;
         assert_eq!(o.flash(0.), 1.);
-        assert_eq!(o.shake(0.012), 0);
         assert_eq!(o.entrance(Enter::Slam), Enter::Ink);
     }
 }

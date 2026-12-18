@@ -46,6 +46,9 @@ pub fn stripped(s: &str) -> &str {
             "explicit",
             "radio edit",
             "official video",
+            "official visualizer",
+            "official lyric video",
+            "official music visualizer",
             "official music video",
             "official audio",
             "lyrics",
@@ -74,7 +77,7 @@ pub fn stripped(s: &str) -> &str {
     }
     s
 }
-fn normalized(s: &str) -> String {
+pub(super) fn normalized(s: &str) -> String {
     stripped(s)
         .to_lowercase()
         .chars()

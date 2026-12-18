@@ -41,6 +41,7 @@ pub struct Settings {
     pub lyric_style: Style,
     pub impact_words: Vec<String>,
     pub lyric_offset_ms: i32,
+    pub netease_enabled: bool,
 }
 
 impl Default for Settings {
@@ -62,11 +63,54 @@ impl Default for Settings {
                 .map(String::from)
                 .collect(),
             lyric_offset_ms: 0,
+            netease_enabled: false,
         }
     }
 }
 
 impl Settings {
+    // This preference is written by the lyric worker. Keep unrelated settings,
+    // comments and formatting intact, including in older configuration files.
+    pub fn save_provider(enabled: bool) -> Result<()> {
+        let dirs = ProjectDirs::from("app", "", "Glyphwave").context("No config directory")?;
+        let path = dirs.config_dir().join("glyphwave.toml");
+        let text = fs::read_to_string(&path)?;
+        fs::write(path, Self::update_provider(&text, enabled)?)?;
+        Ok(())
+    }
+    fn update_provider(text: &str, enabled: bool) -> Result<String> {
+        let mut result = String::new();
+        let mut replaced = false;
+        for line in text.split_inclusive('\n') {
+            if let Some((name, value)) = line.split_once('=')
+                && name.trim() == "netease_enabled"
+            {
+                let current = value
+                    .trim_start()
+                    .split(['#', ' ', '\t', '\r', '\n'])
+                    .next()
+                    .unwrap_or_default();
+                ensure!(
+                    matches!(current, "true" | "false"),
+                    "Invalid provider setting"
+                );
+                result.push_str(&line.replacen(current, &enabled.to_string(), 1));
+                replaced = true;
+            } else {
+                result.push_str(line);
+            }
+        }
+        if !replaced {
+            result = format!("netease_enabled = {enabled}\n{result}");
+        }
+        let mut before: Self = toml::from_str(text)?;
+        before.netease_enabled = enabled;
+        ensure!(
+            before == toml::from_str(&result)?,
+            "Provider setting could not be updated"
+        );
+        Ok(result)
+    }
     pub fn load() -> Result<Self> {
         let dirs = ProjectDirs::from("app", "", "Glyphwave").context("No config directory")?;
         let path = dirs.config_dir().join("glyphwave.toml");
@@ -103,6 +147,18 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn provider_toggle_preserves_other_settings() {
+        let original = "# My defaults\nfps = 144\nnetease_enabled = false # optional\n";
+        let on = Settings::update_provider(original, true).unwrap();
+        assert_eq!(on, original.replace("false", "true"));
+        assert_eq!(Settings::update_provider(&on, false).unwrap(), original);
+        assert!(
+            Settings::update_provider("fps=120", true)
+                .unwrap()
+                .contains("netease_enabled = true")
+        );
+    }
     #[test]
     fn file_roundtrip_and_recovery() -> Result<()> {
         let path = std::env::temp_dir().join(format!("glyphwave-{}.toml", std::process::id()));

@@ -37,6 +37,7 @@ struct Navigation {
 impl Navigation {
     fn apply(&mut self, action: Action) -> bool {
         match action {
+            Action::Provider => {}
             Action::Listen => self.screen = Screen::Stage,
             Action::Settings => {
                 self.back = self.screen;
@@ -95,6 +96,12 @@ impl Interface {
     fn hit(&mut self, grid: &Grid, point: Point) -> Option<Action> {
         match self.nav.screen {
             Screen::Menu => self.menu.point(&grid.ui, point),
+            Screen::Settings
+                if self.lyrics.as_ref().is_some_and(|l| !l.offline)
+                    && ui::provider_rect(&grid.ui).contains(point) =>
+            {
+                Some(Action::Provider)
+            }
             Screen::Settings => ui::back(grid.ui.cols)
                 .0
                 .contains(point)
@@ -106,11 +113,17 @@ impl Interface {
         match (self.nav.screen, key) {
             (Screen::Menu, _) => self.menu.key(key),
             (Screen::Stage, KeyCode::KeyS) => Some(Action::Settings),
+            (Screen::Settings, KeyCode::KeyN) => Some(Action::Provider),
             (_, KeyCode::Escape) => Some(Action::Back),
             _ => None,
         }
     }
     fn activate(&mut self, events: &ActiveEventLoop, action: Action) {
+        if action == Action::Provider
+            && let Some(l) = &mut self.lyrics
+        {
+            l.toggle_provider();
+        }
         self.dock.cancel();
         self.dock.wake(self.last);
         if self.nav.apply(action) {
@@ -160,10 +173,26 @@ impl Interface {
                     self.stage.update(&mut ctx);
                     self.stage.draw(&mut grid.background);
                 }
+                let carousel = self.lyrics.as_ref().is_some_and(|v| v.carousel_visible());
+                let cols = grid.background.cols.max(1);
                 let brightness = (60. + ctx.intensity * 15.) as u16;
-                for cell in &mut grid.background.cells {
-                    for channel in &mut cell.fg[..3] {
-                        *channel = (*channel as u16 * brightness / 100) as u8;
+                for row in grid.background.cells.chunks_mut(cols) {
+                    for (x, cell) in row.iter_mut().enumerate() {
+                        let level = if carousel {
+                            let u = x as f32 / cols as f32;
+                            let edge = ((u - 0.42).abs() * 2.0).clamp(0., 1.);
+                            (14. + 47. * edge.powi(3)) as u16
+                        } else {
+                            brightness
+                        };
+                        for (channel, base) in cell.fg[..3].iter_mut().zip([7u16, 12, 25]) {
+                            *channel = if carousel {
+                                (base + u16::from(*channel).saturating_sub(base) * level / 100)
+                                    as u8
+                            } else {
+                                (*channel as u16 * level / 100) as u8
+                            };
+                        }
                     }
                 }
                 if let Some(lyrics) = &mut self.lyrics {
@@ -173,15 +202,6 @@ impl Interface {
                         t,
                         &self.stage.lyric_zones(),
                     );
-                    let shift = lyrics.shake(ctx.song_time);
-                    if shift != 0 && grid.lyrics.cols >= 60 {
-                        for layer in [&mut grid.background, &mut grid.lyrics] {
-                            let offset = shift.rem_euclid(layer.cols as i32) as usize;
-                            for row in layer.cells.chunks_mut(layer.cols) {
-                                row.rotate_right(offset);
-                            }
-                        }
-                    }
                     self.dock
                         .draw(&mut grid.ui, media, self.cursor, t, lyrics.options.style);
                     self.dock.badge(&mut grid.ui, lyrics.badge(t), t);
@@ -195,7 +215,14 @@ impl Interface {
             grid.background
                 .cells
                 .fill(Cell::new(' ', [0; 4], [7, 12, 25, 255]));
-            ui::placeholder(&mut grid.ui, self.cursor);
+            ui::settings_panel(
+                &mut grid.ui,
+                self.cursor,
+                self.lyrics
+                    .as_ref()
+                    .filter(|v| !v.offline)
+                    .map(|v| v.netease_enabled),
+            );
         }
     }
 }
@@ -408,6 +435,19 @@ impl ApplicationHandler for App {
                     winit::window::CursorIcon::Default
                 });
             }
+            WindowEvent::MouseWheel { delta, .. }
+                if self.ui.nav.screen == Screen::Stage && !self.pattern =>
+            {
+                let dy = match delta {
+                    winit::event::MouseScrollDelta::LineDelta(_, dy) => dy,
+                    winit::event::MouseScrollDelta::PixelDelta(p) => p.y as f32,
+                };
+                if dy != 0.
+                    && let Some(v) = &mut self.ui.lyrics
+                {
+                    v.scroll(-dy.signum() as i32, self.start.elapsed().as_secs_f64());
+                }
+            }
             WindowEvent::MouseInput {
                 state,
                 button: MouseButton::Left,
@@ -466,6 +506,11 @@ impl ApplicationHandler for App {
                 {
                     let t = self.start.elapsed().as_secs_f64();
                     self.ui.dock.key(m, key, self.shift, t);
+                    if matches!(key, ArrowUp | ArrowDown)
+                        && let Some(v) = &mut self.ui.lyrics
+                    {
+                        v.scroll(if key == ArrowUp { -1 } else { 1 }, t);
+                    }
                     if let Some(message) = self
                         .ui
                         .lyrics

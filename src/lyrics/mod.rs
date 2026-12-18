@@ -1,4 +1,5 @@
 mod cache;
+mod carousel;
 mod choreo;
 mod genius;
 mod lrc;
@@ -57,11 +58,30 @@ impl View {
 fn query(track: &TrackInfo) -> Option<Query> {
     let mut title = track.title.trim();
     let mut artist = track.artist.trim().trim_end_matches(" - Topic").trim_end();
-    if let Some((by, name)) = title.split_once(" - ")
-        && (artist.is_empty() || by.eq_ignore_ascii_case(artist))
+    for delimiter in [" - ", " – ", " — ", " | ", " : ", " • ", " // "] {
+        if let Some((by, name)) = title.split_once(delimiter) {
+            let primary = by.split([',', '&']).next().unwrap_or(by).trim();
+            if artist.is_empty()
+                || lrclib::normalized(by.trim()) == lrclib::normalized(artist)
+                || lrclib::normalized(primary) == lrclib::normalized(artist)
+            {
+                title = name.trim();
+                if artist.is_empty() {
+                    artist = primary;
+                }
+                break;
+            }
+        }
+    }
+    // Accept artist prefixes with an unspaced dash on video uploads.
+    if !artist.is_empty()
+        && let Some(prefix) = title.get(..artist.len())
+        && prefix.eq_ignore_ascii_case(artist)
     {
-        title = name.trim();
-        artist = by.trim();
+        let rest = title[artist.len()..].trim_start();
+        if let Some(name) = rest.strip_prefix(['-', '–', '—', ':', '|']) {
+            title = name.trim();
+        }
     }
     if artist.is_empty() || title.is_empty() || title.len() > 512 || artist.len() > 512 {
         return None;
@@ -84,10 +104,40 @@ pub(crate) fn recording_key(track: &TrackInfo) -> Option<String> {
         .then_some(key)
 }
 
+async fn lookup(
+    q: &Query,
+    key: String,
+    cache: Option<&cache::Cache>,
+    api: Option<&mut impl LyricsProvider>,
+    secondary: bool,
+) -> View {
+    let mut view = if let Some(hit) = cache.and_then(|c| c.read(&key)) {
+        View::from_payload(hit.as_ref(), q.duration)
+    } else {
+        let Some(api) = api else { return View::Missing };
+        let Ok(payload) = api.fetch(q).await else {
+            tracing::warn!(secondary, "Lyrics service unavailable");
+            return View::Missing;
+        };
+        let view = View::from_payload(payload.as_ref(), q.duration);
+        if let Some(cache) = cache
+            && let Err(error) = cache.put(key, payload)
+        {
+            tracing::warn!(%error,"Cannot cache lyrics");
+        }
+        view
+    };
+    if secondary && let View::Ready(ref mut l) = view {
+        l.source = Source::Netease;
+    }
+    view
+}
+
 async fn load(
     track: &TrackInfo,
     cache: Option<&cache::Cache>,
     api: Option<&mut impl LyricsProvider>,
+    backup: Option<&mut impl LyricsProvider>,
 ) -> View {
     if let Some(text) = track.embedded_lrc {
         return lrc::parse(text, track.duration, Source::Embedded)
@@ -97,26 +147,18 @@ async fn load(
         return View::Missing;
     };
     let key = lrclib::key(&q);
-    if let Some(hit) = cache.and_then(|c| c.read(&key)) {
-        return View::from_payload(hit.as_ref(), q.duration);
+    let primary = lookup(&q, key.clone(), cache, api, false).await;
+    if matches!(&primary,View::Ready(l) if l.synced) || matches!(primary, View::Instrumental) {
+        return primary;
     }
-    let Some(api) = api else { return View::Missing };
-    // Browser sessions can change metadata several times as a track opens.
-    tokio::time::sleep(Duration::from_millis(250)).await;
-    let Ok(payload) = api.fetch(&q).await else {
-        tracing::warn!("Lyrics service unavailable");
-        return View::Missing;
-    };
-    let view = View::from_payload(payload.as_ref(), q.duration);
-    if let Some(cache) = cache
-        && let Err(error) = cache.put(key, payload)
-    {
-        tracing::warn!(%error,"Cannot cache lyrics");
+    let second = lookup(&q, format!("netease|{key}"), cache, backup, true).await;
+    match second {
+        View::Ready(l) if l.synced || matches!(primary, View::Missing) => View::Ready(l),
+        _ => primary,
     }
-    view
 }
 
-type Job = (u64, Option<TrackInfo>);
+type Job = (u64, Option<TrackInfo>, bool);
 struct Answer {
     id: u64,
     view: Arc<View>,
@@ -160,16 +202,33 @@ async fn worker(
     mut rx: watch::Receiver<Job>,
     tx: watch::Sender<Answer>,
     offline: bool,
+    netease_enabled: bool,
     impact: std::collections::HashSet<String>,
 ) {
     let cache = cache::Cache::system();
+    let mut enabled = netease_enabled;
+    let mut backup = if netease_enabled && !offline {
+        netease::Netease::new().ok()
+    } else {
+        None
+    };
     let mut api = if offline {
         None
     } else {
         lrclib::Lrclib::new().ok()
     };
     while rx.changed().await.is_ok() {
-        let (generation, Some(track)) = rx.borrow_and_update().clone() else {
+        let (generation, track, requested) = rx.borrow_and_update().clone();
+        if enabled != requested {
+            enabled = requested;
+            if let Err(error) = crate::config::Settings::save_provider(enabled) {
+                tracing::warn!(%error,"Provider preference only changed for this session");
+            }
+            if enabled && !offline && backup.is_none() {
+                backup = netease::Netease::new().ok();
+            }
+        }
+        let Some(track) = track else {
             continue;
         };
         tokio::select! {
@@ -178,7 +237,10 @@ async fn worker(
                 if changed.is_err(){break;}
                 rx.mark_changed();
             }
-            view=load(&track,cache.as_ref(),api.as_mut())=>{
+            view=async {
+                if !offline {tokio::time::sleep(Duration::from_millis(250)).await;}
+                load(&track,cache.as_ref(),api.as_mut(),backup.as_mut().filter(|_|enabled)).await
+            }=>{
                 if let View::Ready(l)=&view{
                     tracing::info!(source=?l.source,language=?l.language,synced=l.synced,lines=l.lines.len(),word_timing=l.lines.iter().flat_map(|line|&line.words).any(|word|word.timed),"Lyrics ready");
                 }
@@ -196,6 +258,10 @@ async fn worker(
 }
 
 pub struct Viewer {
+    pub netease_enabled: bool,
+    pub offline: bool,
+    request: u64,
+    carousel: carousel::Carousel,
     program: Option<Arc<choreo::Program>>,
     stage: stage::Stage,
     intro: Option<f64>,
@@ -210,13 +276,14 @@ pub struct Viewer {
 }
 impl Viewer {
     pub fn new(offline: bool, settings: &crate::config::Settings) -> Result<Self> {
-        let (jobs, rx) = watch::channel((0, None));
+        let (jobs, rx) = watch::channel((0, None, settings.netease_enabled));
         let (tx, ready) = watch::channel(Answer {
             id: 0,
             view: Arc::new(View::Idle),
             extra: Arc::default(),
             program: None,
         });
+        let netease_enabled = settings.netease_enabled;
         let impact = settings
             .impact_words
             .iter()
@@ -229,11 +296,15 @@ impl Viewer {
                     .enable_all()
                     .build()
                 {
-                    Ok(rt) => rt.block_on(worker(rx, tx, offline, impact)),
+                    Ok(rt) => rt.block_on(worker(rx, tx, offline, netease_enabled, impact)),
                     Err(error) => tracing::warn!(%error,"Lyrics worker unavailable"),
                 }
             })?;
         Ok(Self {
+            netease_enabled,
+            offline,
+            request: 0,
+            carousel: carousel::Carousel::default(),
             program: None,
             stage: stage::Stage::default(),
             intro: None,
@@ -251,10 +322,17 @@ impl Viewer {
             wanted: Arc::default(),
         })
     }
+    pub fn toggle_provider(&mut self) {
+        if !self.offline {
+            self.netease_enabled = !self.netease_enabled;
+            self.generation = u64::MAX;
+        }
+    }
     pub fn poll(&mut self, m: &Media) {
         if m.generation() != self.generation {
             self.generation = m.generation();
             self.program = None;
+            self.carousel = carousel::Carousel::default();
             self.intro = None;
             self.stage = stage::Stage::default();
             self.view = Arc::new(if m.track().is_some() {
@@ -262,12 +340,13 @@ impl Viewer {
             } else {
                 View::Idle
             });
+            self.request = self.request.wrapping_add(1);
             self.jobs
-                .send_replace((self.generation, m.track().cloned()));
+                .send_replace((self.request, m.track().cloned(), self.netease_enabled));
         }
         if self.ready.has_changed().unwrap_or(false) {
             let answer = self.ready.borrow_and_update();
-            if answer.id == self.generation {
+            if answer.id == self.request {
                 self.view = answer.view.clone();
                 self.wanted = answer.extra.clone();
                 self.program = answer.program.clone();
@@ -281,7 +360,7 @@ impl Viewer {
             View::Loading => {
                 ["| lyrics", "/ lyrics", "- lyrics", "\\ lyrics"][(t * 7.) as usize % 4]
             }
-            View::Ready(lyrics) if !lyrics.synced => "unsynced",
+            View::Ready(lyrics) if !lyrics.synced => "unsynced  ↑ ↓",
             View::Instrumental => "instrumental",
             _ => "",
         }
@@ -319,24 +398,13 @@ impl Viewer {
             _ => return None,
         })
     }
-    pub fn shake(&self, t: Option<f64>) -> i32 {
-        if self.timing_view || !matches!(*self.view, View::Ready(_)) {
-            return 0;
+    pub fn scroll(&mut self, delta: i32, clock: f64) {
+        if matches!(&*self.view,View::Ready(l) if !l.synced) {
+            self.carousel.step(delta, clock);
         }
-        let (Some(t), Some(program)) = (t, &self.program) else {
-            return 0;
-        };
-        let score = program.score(self.options.style);
-        score
-            .visible(t)
-            .rev()
-            .find_map(|i| {
-                let phrase = &score.phrases[i];
-                let beat = &phrase.beats[phrase.hero?];
-                (beat.enter == moves::Enter::Slam && t >= beat.start)
-                    .then(|| self.options.shake(t - beat.start))
-            })
-            .unwrap_or(0)
+    }
+    pub fn carousel_visible(&self) -> bool {
+        matches!(&*self.view,View::Ready(l) if !self.timing_view || !l.synced)
     }
     pub fn intensity(&self, t: Option<f64>) -> f32 {
         if matches!(*self.view, View::Instrumental) {
@@ -360,11 +428,14 @@ impl Viewer {
         if layer.rows < 10 || layer.cols < 10 {
             return;
         }
-        if let View::Ready(l) = &*self.view
-            && self.timing_view
-        {
-            if let Some(line) = l.at(t) {
-                draw_line(layer, line, t, &self.loaded);
+        if let View::Ready(l) = &*self.view {
+            if self.timing_view && l.synced {
+                if let Some(line) = l.at(t) {
+                    draw_line(layer, line, t, &self.loaded);
+                }
+            } else {
+                self.carousel
+                    .draw(layer, l, t, clock, self.options, &self.loaded);
             }
             return;
         }
@@ -437,7 +508,7 @@ fn draw_line(layer: &mut GridLayer, line: &lrc::Line, t: f64, extra: &[char]) {
         let dark = [7, 12, 25, 255];
         layer.cells[base + x - 2..base + x + len + 2].fill(Cell::new(' ', WHITE, dark));
         for word in *words {
-            let active = t >= word.start && t < word.end;
+            let active = line.words.iter().all(|w| w.timed) && t >= word.start && t < word.end;
             let (fg, bg) = if active { (dark, MINT) } else { (WHITE, dark) };
             for ch in word.text.chars().take(width) {
                 let c = display(ch);
@@ -535,22 +606,73 @@ mod tests {
             offline: true,
         };
         assert!(matches!(
-            load(&track, Some(&cache), Some(&mut api)).await,
+            load(&track, Some(&cache), Some(&mut api), None::<&mut Fake>).await,
             View::Missing
         ));
         api.offline = false;
         assert!(matches!(
-            load(&track, Some(&cache), Some(&mut api)).await,
+            load(&track, Some(&cache), Some(&mut api), None::<&mut Fake>).await,
             View::Ready(_)
         ));
         assert!(matches!(
-            load(&track, Some(&cache), None::<&mut Fake>).await,
+            load(&track, Some(&cache), None::<&mut Fake>, None::<&mut Fake>).await,
             View::Ready(_)
         ));
         assert_eq!(api.calls, 2);
         std::fs::remove_file(cache.path(&lrclib::key(&query(&track).unwrap()))).unwrap();
         std::fs::remove_dir(cache.0).unwrap();
     }
+    #[test]
+    fn artist_prefixes_are_removed_only_for_the_matching_artist() {
+        let mut t = track();
+        for title in [
+            "Studio—Signal",
+            "Studio, Friend - Signal",
+            "Studio – Signal (Official Music Video)",
+        ] {
+            t.title = title.into();
+            assert_eq!(recording_key(&t).unwrap(), "studio|signal|180");
+        }
+        t.title = "Another - Signal".into();
+        assert_eq!(query(&t).unwrap().title, "Another - Signal");
+    }
+
+    #[tokio::test]
+    async fn secondary_provider_respects_primary_hits_and_cache() {
+        let t = track();
+        let key = recording_key(&t).unwrap();
+        let cache =
+            cache::Cache(std::env::temp_dir().join(format!("gw-backup-{}", std::process::id())));
+        let mut fake = Fake {
+            calls: 0,
+            offline: false,
+        };
+        let mut primary = Fake {
+            calls: 0,
+            offline: false,
+        };
+        let first = load(&t, None, Some(&mut primary), Some(&mut fake)).await;
+        assert!(matches!(first,View::Ready(l) if l.source==Source::Lrclib));
+        assert_eq!(fake.calls, 0);
+        cache
+            .put(key.clone(), Some(Payload::Plain("a\nb".into(), 180.)))
+            .unwrap();
+        fake.offline = true;
+        let result = load(&t, Some(&cache), Some(&mut primary), Some(&mut fake)).await;
+        assert!(matches!(result,View::Ready(l) if !l.synced));
+        fake.offline = false;
+        let result = load(&t, Some(&cache), Some(&mut primary), Some(&mut fake)).await;
+        assert!(matches!(result,View::Ready(l) if l.source==Source::Netease && l.synced));
+        cache.put(key.clone(), None).unwrap();
+        let offline = load(&t, Some(&cache), None::<&mut Fake>, None::<&mut Fake>).await;
+        assert!(matches!(offline,View::Ready(l) if l.source==Source::Netease));
+        assert_eq!(fake.calls, 2);
+        assert_eq!(primary.calls, 1);
+        std::fs::remove_file(cache.path(&key)).unwrap();
+        std::fs::remove_file(cache.path(&format!("netease|{key}"))).unwrap();
+        std::fs::remove_dir(cache.0).unwrap();
+    }
+
     #[test]
     fn plain_and_instrumental_are_distinct() {
         let plain = View::from_payload(Some(&Payload::Plain("one\ntwo".into(), 120.)), 120.);

@@ -3,7 +3,12 @@ use fontdue::Font;
 use std::sync::Arc;
 
 const LARGE: u16 = 288;
-pub const OVERFLOW: u16 = LARGE + 384;
+const TRIPLE: u16 = LARGE + 384;
+pub const OVERFLOW: u16 = TRIPLE + 960;
+pub fn triple_glyph(c: char) -> u16 {
+    let i = glyph(c) - 1;
+    TRIPLE + (i / 10) * 96 + (i % 10) * 3
+}
 pub fn large_glyph(c: char) -> u16 {
     let i = glyph(c) - 1;
     LARGE + (i / 16) * 64 + (i % 16) * 2
@@ -98,23 +103,30 @@ impl Atlas {
                 }
             }
         }
-        // Large lyric text is rasterized at twice the resolution. Each 2x2
-        // group references the same tile and chooses a quadrant in the shader.
-        let double_baseline = (2 * h as i32 + font.metrics('H', 2. * px).height as i32) / 2;
-        for c in ' '..='~' {
-            let id = large_glyph(c) as usize;
-            let offset = id / COLUMNS * h * stride + id % COLUMNS * w;
-            let (m, bitmap) = font.rasterize(c, 2. * px);
-            for y in 0..m.height {
-                let row = double_baseline - m.ymin - m.height as i32 + y as i32;
-                if !(0..2 * h as i32).contains(&row) {
-                    continue;
-                }
-                for x in 0..m.width {
-                    let col = m.xmin + x as i32;
-                    if (0..2 * w as i32).contains(&col) {
-                        pixels[offset + row as usize * stride + col as usize] =
-                            bitmap[y * m.width + x];
+        // Rasterize both scaled faces directly. Each 2x2 or 3x3 group
+        // references one atlas tile and chooses a subregion in the shader.
+        for scale in [2, 3] {
+            let size = scale as f32 * px;
+            let scaled_baseline = (scale * h as i32 + font.metrics('H', size).height as i32) / 2;
+            for c in ' '..='~' {
+                let id = if scale == 2 {
+                    large_glyph(c)
+                } else {
+                    triple_glyph(c)
+                } as usize;
+                let offset = id / COLUMNS * h * stride + id % COLUMNS * w;
+                let (m, bitmap) = font.rasterize(c, size);
+                for y in 0..m.height {
+                    let row = scaled_baseline - m.ymin - m.height as i32 + y as i32;
+                    if !(0..scale * h as i32).contains(&row) {
+                        continue;
+                    }
+                    for x in 0..m.width {
+                        let col = m.xmin + x as i32;
+                        if (0..scale * w as i32).contains(&col) {
+                            pixels[offset + row as usize * stride + col as usize] =
+                                bitmap[y * m.width + x];
+                        }
                     }
                 }
             }

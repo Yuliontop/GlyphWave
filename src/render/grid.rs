@@ -8,7 +8,8 @@ pub type Color = [u8; 4];
 pub struct Cell {
     pub glyph: u16,
     pub flags: u8,
-    pad: u8,
+    // Nonzero on carousel cells. Fractional row position in 1/254 steps + 1.
+    pub scroll: u8,
     pub fg: Color,
     pub bg: Color,
 }
@@ -26,6 +27,7 @@ impl Cell {
         if top.glyph != 0 {
             self.glyph = top.glyph;
             self.flags = top.flags;
+            self.scroll = top.scroll;
         }
         self.bg = over(top.bg, self.bg);
         if top.glyph != 0 {
@@ -104,7 +106,7 @@ impl Grid {
         self.mask.fill(0);
         if halo > 0 {
             for (i, c) in self.lyrics.cells.iter().enumerate() {
-                if c.glyph <= 1 || c.fg[3] == 0 {
+                if c.glyph <= 1 || c.fg[3] == 0 || c.scroll != 0 {
                     continue;
                 }
                 let (x, y) = (i % w, i / w);
@@ -123,7 +125,17 @@ impl Grid {
                 out.fg = over(dim, out.fg);
                 out.bg = over(dim, out.bg);
             }
-            out.overlay(self.lyrics.cells[i]);
+            let lyric = self.lyrics.cells[i];
+            if lyric.scroll != 0 && self.ui.cells[i] == Cell::default() {
+                // Both Stage backgrounds use an ASCII ramp. Keep its tile and ink
+                // in the unused paper channel so letters scroll over it seamlessly.
+                let mut under = out.fg;
+                under[3] = u8::try_from(out.glyph).unwrap_or(0);
+                *out = lyric;
+                out.bg = under;
+                continue;
+            }
+            out.overlay(lyric);
             out.overlay(self.ui.cells[i]);
         }
         &self.output

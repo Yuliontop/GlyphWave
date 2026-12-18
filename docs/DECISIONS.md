@@ -60,3 +60,10 @@
 - Keep grouping words for layout. Reveal each word on its own cue and size the entrance to the time available. Crossfade highlights and use fractional pixel motion with interpolation inside the glyph. Reserve fade time when two fast lines follow in succession.
 - Cinematic uses a soft sweep on large words. Keep scrambled glyphs, stepped zoom and camera shake in Wild. Reduce motion still disables displacement. Fade the local background and halo with the letters.
 - Apply track adjustments to the lyric clock only. Store them under the same normalized recording key as the lyrics and fall back to the old metadata key when needed. Keep individual listening choices in the local cache.
+
+## Phase 6 revision · Lyric carousel
+
+- Replace scattered lyrics with a stable, left-aligned column. Reserve the header and dock, wrap at word boundaries, center the current block and fade the lines above and below. Compute the scroll from song time so pausing and rewinding reproduce the same frame.
+- Highlight a whole line unless every word in that line has its own timestamp. Do not rely on syllable estimates for karaoke. Display plain lyrics as a manual reading view. For an exact artist and title match with a video 3 to 120 seconds longer than the recording, the fallback can supply text for manual reading only.
+- Reuse the existing grid draw. Render ASCII at two or three times the original resolution, interpolate fractional row motion and retain the background glyph under each letter. The original title treatment remains available for missing lyrics and instrumental tracks.
+- Use LRCLIB first. Check the optional NetEase source on misses, errors and plain results. Cache each source separately so a negative primary entry cannot block a secondary lookup. Keep the primary text on fallback errors. Neither offline mode nor the silent demo makes a provider request.

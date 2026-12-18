@@ -4,6 +4,7 @@ use unicode_segmentation::UnicodeSegmentation;
 pub enum Source {
     Embedded,
     Lrclib,
+    Netease,
 }
 #[derive(Debug)]
 pub struct Lyrics {
