@@ -1,4 +1,5 @@
 use super::{
+    accents::{Accent, stutter_count},
     lrc::{Line, Lyrics},
     moves::{Options, blend, ease},
 };
@@ -19,6 +20,8 @@ struct Row {
     start: usize,
     len: usize,
     word: usize,
+    letters: usize,
+    repeats: u8,
 }
 struct Block {
     rows: Vec<Row>,
@@ -41,6 +44,7 @@ fn wrap(line: &Line, width: usize, scale: usize, top: usize) -> Block {
     let (mut x, mut y) = (0, top);
     for (word, w) in line.words.iter().enumerate() {
         let len = w.text.chars().count();
+        let repeats = stutter_count(&w.text);
         if x > 0 && x + len > width {
             x = 0;
             y += scale + 1;
@@ -54,6 +58,8 @@ fn wrap(line: &Line, width: usize, scale: usize, top: usize) -> Block {
                 start,
                 len: take,
                 word,
+                letters: len,
+                repeats,
             });
             start += take;
             x += take + 1;
@@ -131,9 +137,9 @@ impl Carousel {
         layer: &mut GridLayer,
         l: &Lyrics,
         t: f64,
-        clock: f64,
         options: Options,
         extra: &[char],
+        emphasis: &[Option<usize>],
     ) {
         let (cols, rows) = (layer.cols, layer.rows);
         if cols < 10 || rows < 10 || l.lines.is_empty() {
@@ -163,7 +169,7 @@ impl Carousel {
         let mut origin = self.blocks[prev].center
             + (self.blocks[active].center - self.blocks[prev].center) * progress;
         if !l.synced && !options.reduce_motion {
-            origin = self.manual_position(clock);
+            origin = self.manual_position(t);
         }
         let anchor = (rows as f32 * 0.46).round();
         let visible = (rows - 8) as f32;
@@ -215,6 +221,24 @@ impl Carousel {
                     WHITE
                 };
                 let ink = blend(PAPER, blend(dim, active_ink, focus), edge);
+                // A partially stamped line uses the line cue for every effect.
+                let (start, end) = if b.timed {
+                    (w.start, w.end)
+                } else {
+                    (line.start, line.end)
+                };
+                let effect = if l.synced {
+                    Accent::at(
+                        options,
+                        emphasis.get(idx).copied().flatten() == Some(r.word),
+                        r.repeats,
+                        b.timed,
+                        t - start,
+                        end - start,
+                    )
+                } else {
+                    Accent::Plain
+                };
                 let mut x = self.left + r.x * self.scale;
                 let mut pen = Pen {
                     layer,
@@ -228,10 +252,19 @@ impl Carousel {
                         '▌',
                         blend(PAPER, accent, focus * edge),
                         false,
+                        255,
                     );
                 }
-                for c in w.text.chars().skip(r.start).take(r.len) {
-                    pen.put(x, super::display(c), ink, true);
+                for (j, c) in w.text.chars().skip(r.start).take(r.len).enumerate() {
+                    if let Some((color, fx)) =
+                        effect.letter(r.start + j, r.letters, ink, focus * edge)
+                    {
+                        pen.put(x, super::display(c), color, true, fx);
+                    } else {
+                        // Reserve the same space in the preview and on the active
+                        // line, so the word never disappears as it enters focus.
+                        pen.put(x, '.', blend(PAPER, ink, 0.45), false, 255);
+                    }
                     x += self.scale;
                 }
             }
@@ -245,8 +278,10 @@ struct Pen<'a> {
     scale: usize,
 }
 impl Pen<'_> {
-    fn put(&mut self, x: usize, c: char, color: Color, bold: bool) {
+    fn put(&mut self, x: usize, c: char, color: Color, bold: bool, fx: u8) {
         let mut cell = Cell::new(c, color, PAPER);
+        // The grid packs this byte alongside the ink when compositing.
+        cell.bg[3] = fx;
         let large = self.scale > 1 && c.is_ascii_graphic();
         if large {
             cell.glyph = if self.scale == 3 {
@@ -294,7 +329,7 @@ mod tests {
     }
     fn frame(c: &mut Carousel, l: &Lyrics, t: f64) -> GridLayer {
         let mut layer = Grid::new(112, 42).lyrics;
-        c.draw(&mut layer, l, t, t, options(), &[]);
+        c.draw(&mut layer, l, t, options(), &[], &[]);
         layer
     }
     #[test]
@@ -348,7 +383,7 @@ mod tests {
         for (cols, rows) in sizes.drain(..) {
             let mut layer = Grid::new(cols, rows).lyrics;
             for t in [0., 4.2, 5.77, 42.1, 86., 132., 179.] {
-                c.draw(&mut layer, &l, t, t, options(), &[]);
+                c.draw(&mut layer, &l, t, options(), &[], &[]);
                 assert!(
                     layer.cells[..4 * cols]
                         .iter()
@@ -358,6 +393,87 @@ mod tests {
             }
         }
         assert_eq!(frame(&mut c, &l, 5.81).cells, sample.cells);
+    }
+    #[test]
+    fn styled_demo_keeps_geometry_and_seeks_to_the_same_letters() {
+        use crate::{config::Settings, lyrics::choreo};
+        let l = sheet(include_str!("../../assets/blue-hour.lrc"));
+        let impact = Settings::default().impact_words.into_iter().collect();
+        let program = choreo::prepare(&l, "blue-hour", &impact);
+        let mut c = Carousel::default();
+        let mut render = |t, style, reduce_motion| {
+            let mut layer = Grid::new(150, 45).lyrics;
+            let opts = Options {
+                style,
+                reduce_motion,
+                ..options()
+            };
+            c.draw(&mut layer, &l, t, opts, &[], &program.score(style).emphasis);
+            layer
+        };
+        let affected = |frame: &GridLayer| {
+            frame
+                .cells
+                .iter()
+                .filter(|cell| cell.scroll != 0 && cell.bg[3] != 255)
+                .count()
+        };
+        let dots = |frame: &GridLayer| {
+            frame
+                .cells
+                .iter()
+                .filter(|cell| cell.glyph == triple_glyph('.'))
+                .count()
+        };
+        let calm = render(7.46, Style::Calm, false);
+        assert_eq!((affected(&calm), dots(&calm)), (0, 0));
+        let before = render(6.7, Style::Cinematic, false);
+        let typing = render(7.1, Style::Cinematic, false);
+        let full = render(7.46, Style::Cinematic, false);
+        assert!(dots(&before) > dots(&typing) && dots(&typing) > dots(&full));
+        assert_eq!(affected(&full), 4 * 12);
+        assert!(
+            full.cells
+                .iter()
+                .zip(&calm.cells)
+                .all(|(a, b)| (a.glyph, a.scroll) == (b.glyph, b.scroll))
+        );
+        let glitch = render(9.45, Style::Wild, false);
+        assert_eq!(affected(&glitch), 7 * 12);
+        assert!(
+            glitch
+                .cells
+                .iter()
+                .filter(|cell| cell.scroll != 0)
+                .all(|cell| cell.bg[3] == 255 || cell.bg[3] < 128)
+        );
+        assert_eq!(affected(&render(10.2, Style::Wild, false)), 0);
+        let still = render(9.45, Style::Wild, true);
+        assert_eq!((affected(&still), dots(&still)), (0, 0));
+        assert_eq!(typing.cells, render(7.1, Style::Cinematic, false).cells);
+    }
+    #[test]
+    fn line_cues_only_enlarge_the_emphasized_word() {
+        for text in ["[00:00]Feel the beat", "[00:00]Feel the <00:03>beat"] {
+            let l = sheet(text);
+            let mut c = Carousel::default();
+            let mut layer = Grid::new(112, 42).lyrics;
+            c.draw(&mut layer, &l, 0.35, options(), &[], &[Some(2)]);
+            let plain = frame(&mut c, &l, 0.35);
+            assert!(
+                layer
+                    .cells
+                    .iter()
+                    .zip(&plain.cells)
+                    .all(|(a, b)| a.glyph == b.glyph)
+            );
+            assert!(
+                layer
+                    .cells
+                    .iter()
+                    .any(|c| c.glyph == large_glyph('b') && c.bg[3] < 255)
+            );
+        }
     }
     #[test]
     fn manual_scroll_and_reduce_motion() {
@@ -372,11 +488,11 @@ mod tests {
             &mut layer,
             &l,
             80.,
-            80.,
             Options {
                 reduce_motion: true,
                 ..options()
             },
+            &[],
             &[],
         );
         assert_eq!(layer.cells, frame(&mut c, &l, 80.4).cells);

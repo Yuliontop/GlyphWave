@@ -1,3 +1,4 @@
+mod accents;
 mod cache;
 mod carousel;
 mod choreo;
@@ -434,8 +435,18 @@ impl Viewer {
                     draw_line(layer, line, t, &self.loaded);
                 }
             } else {
-                self.carousel
-                    .draw(layer, l, t, clock, self.options, &self.loaded);
+                let emphasis = self
+                    .program
+                    .as_ref()
+                    .map_or(&[][..], |p| p.score(self.options.style).emphasis.as_slice());
+                self.carousel.draw(
+                    layer,
+                    l,
+                    if l.synced { t } else { clock },
+                    self.options,
+                    &self.loaded,
+                    emphasis,
+                );
             }
             return;
         }

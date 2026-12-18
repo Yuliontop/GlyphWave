@@ -8,7 +8,7 @@ const SONGS: [(&str, f64, &str); 2] = [
     (
         "Blue Hour",
         156.,
-        "[00:00.50]Daylight drifts away\n[00:04.00]The harbor comes alive",
+        include_str!("../../assets/blue-hour.lrc"),
     ),
 ];
 

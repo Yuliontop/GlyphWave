@@ -132,6 +132,9 @@ impl Grid {
                 let mut under = out.fg;
                 under[3] = u8::try_from(out.glyph).unwrap_or(0);
                 *out = lyric;
+                // Carousel foreground is opaque. Its fourth byte carries the
+                // glyph effect without increasing the GPU instance stride.
+                out.fg[3] = lyric.bg[3];
                 out.bg = under;
                 continue;
             }

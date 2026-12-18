@@ -61,6 +61,9 @@ pub struct Phrase {
 pub struct Score {
     pub phrases: Vec<Phrase>,
     pub style: Style,
+    // Original line and word indices. Splitting long lines into beats must
+    // never change which word the carousel accents.
+    pub emphasis: Vec<Option<usize>>,
 }
 impl Score {
     pub fn visible(&self, t: f64) -> std::ops::Range<usize> {
@@ -215,6 +218,7 @@ pub fn prepare(l: &Lyrics, track: &str, impact: &HashSet<String>) -> Program {
     let mut scores = Vec::new();
     for style in Style::ALL {
         let mut parts = Vec::new();
+        let mut emphasis = vec![None; l.lines.len()];
         let (threshold, cooldown) = if style == Style::Wild {
             (3, 2.)
         } else {
@@ -252,6 +256,9 @@ pub fn prepare(l: &Lyrics, track: &str, impact: &HashSet<String>) -> Program {
             };
             if let Some(h) = hero {
                 prev_hero = words[h].start;
+                if style != Style::Calm {
+                    emphasis[i] = Some(h);
+                }
             }
             split(words, hero, line.start, line.end, chorus, &mut parts);
         }
@@ -375,7 +382,11 @@ pub fn prepare(l: &Lyrics, track: &str, impact: &HashSet<String>) -> Program {
                 seed,
             });
         }
-        scores.push(Score { phrases, style });
+        scores.push(Score {
+            phrases,
+            style,
+            emphasis,
+        });
         if !l.synced {
             break;
         }
@@ -431,6 +442,7 @@ pub fn title(title: &str, artist: &str) -> Program {
         }
         scores.push(Score {
             style,
+            emphasis: Vec::new(),
             phrases: vec![Phrase {
                 beats,
                 start: 0.,
@@ -473,6 +485,8 @@ mod tests {
                 .unwrap(),
         ] {
             let program = plan(line);
+            assert_eq!(program.score(Style::Cinematic).emphasis, [Some(2)]);
+            assert_eq!(program.score(Style::Calm).emphasis, [None]);
             let line = &program.score(Style::Cinematic).phrases[0];
             assert_eq!(line.hero, Some(1));
             assert_eq!(
@@ -492,6 +506,14 @@ mod tests {
                 assert!((b.start - b.reveal() - 0.08).abs() < 1e-9);
             }
         }
+    }
+
+    #[test]
+    fn carousel_keeps_original_word_index_after_split() {
+        let p = plan("[00:01]we go past the cars, over the bridge into the LIGHT!");
+        let s = p.score(Style::Cinematic);
+        assert_eq!(s.phrases.len(), 2);
+        assert_eq!(s.emphasis, [Some(10)]);
     }
 
     #[test]

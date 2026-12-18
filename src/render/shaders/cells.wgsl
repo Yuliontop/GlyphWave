@@ -10,6 +10,7 @@ struct Out {
     @location(3) @interpolate(flat) drift: vec2f,
     @location(4) @interpolate(flat) carousel: vec3f,
     @location(5) under: vec2f,
+    @location(6) @interpolate(flat) effect: vec2f,
 }
 
 @vertex
@@ -37,13 +38,20 @@ fn vertex(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32,
         let part = vec2f(f32(flags & 3u), f32((flags >> 2u) & 3u) - f32(scroll - 1u) / 254.);
         let zoom = f32((flags >> 4u) & 3u);
         let extent = vec2f(cell) * select(1., zoom, (flags & 64u) != 0u);
-        let coord = vec2f(tile) + (vec2f(corner) + part) * extent / zoom;
+        // Only carousel ink repurposes alpha as a local text effect.
+        let code = round(fg.a * 255.);
+        let swell = select((255. - code) / 127., 0., code < 128.);
+        let split = max(0., (127. - code) / 127.);
+        let pivot = vec2f(0.5, 0.63);
+        let local = (vec2f(corner) + part) / zoom;
+        let coord = vec2f(tile) + (pivot + (local - pivot) / (1. + vec2f(0.10, 0.245) * swell)) * extent;
         let under_id = u32(round(bg.a * 255.));
         let under = vec2f((vec2u(under_id % 32u, under_id / 32u) + corner) * cell);
         return Out(vec4f(clip,0.,1.), coord, fg.rgb, bg.rgb, vec2f(f32(tile.y), f32(tile.y)+extent.y),
-            vec3f(1., f32(tile.x), select(0., 0.85, (flags & 128u) != 0u)), under);
+            vec3f(1., f32(tile.x), select(0., 0.85, (flags & 128u) != 0u)), under,
+            vec2f(extent.x, swell - split));
     }
-    return Out(vec4f(clip, 0., 1.), vec2f(tile) + uv * size, ink, paper, drift, vec3f(0.),vec2f(0.));
+    return Out(vec4f(clip, 0., 1.), vec2f(tile) + uv * size, ink, paper, drift, vec3f(0.),vec2f(0.), vec2f(0.));
 }
 
 fn row_coverage(p: vec2i, bounds: vec2f, style: vec3f) -> f32 {
@@ -55,16 +63,46 @@ fn row_coverage(p: vec2i, bounds: vec2f, style: vec3f) -> f32 {
     return center;
 }
 
+fn column_coverage(p: vec2i, frac: f32, in: Out) -> f32 {
+    if p.x < i32(in.carousel.y) || p.x >= i32(in.carousel.y + in.effect.x) { return 0.; }
+    return mix(row_coverage(p, in.drift, in.carousel),
+        row_coverage(p + vec2i(0,1), in.drift, in.carousel), frac);
+}
+
 @fragment
 fn fragment(in: Out) -> @location(0) vec4f {
     var coverage: f32;
     var paper = in.paper;
+    var ink = in.ink;
     if in.carousel.x > 0. {
         paper = mix(vec3f(7.,12.,25.)/255., in.paper, textureLoad(atlas,vec2i(in.under),0).r);
         let y = in.texel.y - 0.5;
-        let p = vec2i(i32(in.texel.x), i32(floor(y)));
-        coverage = mix(row_coverage(p, in.drift, in.carousel),
-            row_coverage(p + vec2i(0,1), in.drift, in.carousel), fract(y));
+        let x = in.texel.x - 0.5;
+        let p = vec2i(i32(floor(x)), i32(floor(y)));
+        let f = fract(y);
+        if in.effect.y > 0. {
+            coverage = mix(column_coverage(p, f, in), column_coverage(p + vec2i(1,0), f, in), fract(x));
+        } else {
+            let q = vec2i(i32(in.texel.x), p.y);
+            coverage = column_coverage(q, f, in);
+            if in.effect.y < 0. {
+                // Tear two narrow bands inside the stutter. The base stays
+                // legible and every displaced sample stays in this glyph.
+                let strength = -in.effect.y;
+                let v = (in.texel.y - in.drift.x) / (in.drift.y - in.drift.x);
+                let dy = v + strength * 0.085;
+                let band = select(0., 1., dy > 0.35 && dy < 0.44)
+                         - select(0., 1., dy > 0.62 && dy < 0.70);
+                let offset = vec2i(i32(round(in.effect.x * strength * 0.20)), 0);
+                let cyan = column_coverage(q - offset, f, in);
+                let pink = column_coverage(q + offset, f, in);
+                let shifted = select(pink, cyan, band > 0.);
+                coverage = mix(coverage, shifted, abs(band) * strength * 0.87);
+                paper = mix(paper, vec3f(0.23,0.98,1.), cyan * strength * 0.88);
+                paper = mix(paper, vec3f(1.,0.23,0.61), pink * strength * 0.84);
+                ink = mix(ink, vec3f(1.,0.9,1.), strength * 0.6);
+            }
+        }
     } else {
     // Interpolate only moving lyrics, never sample the next glyph in the atlas.
     let uv = vec2i(in.texel) + vec2i(0, i32(in.drift.x));
@@ -75,6 +113,6 @@ fn fragment(in: Out) -> @location(0) vec4f {
         coverage = select(0., mix(coverage, below, fract(in.drift.x)), uv.y < edge);
     }
     }
-    let rgb = mix(paper, in.ink, coverage);
+    let rgb = mix(paper, ink, coverage);
     return vec4f(select(pow((rgb + 0.055) / 1.055, vec3f(2.4)), rgb / 12.92, rgb <= vec3f(0.04045)), 1.);
 }

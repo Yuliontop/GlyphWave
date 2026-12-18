@@ -67,3 +67,10 @@
 - Highlight a whole line unless every word in that line has its own timestamp. Do not rely on syllable estimates for karaoke. Display plain lyrics as a manual reading view. For an exact artist and title match with a video 3 to 120 seconds longer than the recording, the fallback can supply text for manual reading only.
 - Reuse the existing grid draw. Render ASCII at two or three times the original resolution, interpolate fractional row motion and retain the background glyph under each letter. The original title treatment remains available for missing lyrics and instrumental tracks.
 - Use LRCLIB first. Check the optional NetEase source on misses, errors and plain results. Cache each source separately so a negative primary entry cannot block a secondary lookup. Keep the primary text on fallback errors. Neither offline mode nor the silent demo makes a provider request.
+
+## Phase 6 revision · Carousel text styles
+
+- Keep the original word index selected by the lyric scorer before phrase splitting. Cinematic and Wild each accent at most one word per line. A written stutter takes precedence over a size accent in Wild.
+- Reserve every letter position during wrapping. For complete word timing, reveal accented words lasting at least 340 ms during the first 40% of their cue, up to 460 ms. Keep short words and line-timed lyrics fully readable. Use the playback clock so pausing, seeking and looping reproduce the effect.
+- Store a local size or color split value in an unused byte of the opaque carousel glyph. Sample within that glyph in the existing shader. Keep the visualizer unchanged until Phase 7.
+- Reduce motion bypasses both treatments. Reduce flashing uses a single smooth split instead of repeated pulses.
