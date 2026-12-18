@@ -589,6 +589,7 @@ mod tests {
                     Some((5., h as f32 - 1.)),
                     10.,
                     crate::config::Style::Cinematic,
+                    "Midnight Ridge",
                 );
             }
         }

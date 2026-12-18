@@ -1,6 +1,9 @@
 use crate::{config::Style, render::grid::Color};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Enter {
+    Assemble,
+    Rain,
+    Bloom,
     Typewriter,
     Decode,
     Slam,
@@ -17,6 +20,9 @@ pub enum Idle {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Exit {
+    Shatter,
+    Sink,
+    Wipe,
     Dissolve,
     Drift,
 }
@@ -89,8 +95,10 @@ pub fn slam_scale(age: f64) -> f64 {
 }
 #[derive(Debug, PartialEq)]
 pub struct Letter {
+    pub x: f32,
     pub glyph: char,
     pub y: f32,
+    pub lift: f32,
     pub power: f32,
 }
 
@@ -136,12 +144,20 @@ impl Motion {
             Enter::Ink => 0.26,
             Enter::Wave => 0.34,
             Enter::Decode => 0.22,
+            Enter::Assemble | Enter::Rain => 0.23,
+            Enter::Bloom => 0.,
             Enter::Slam => 0.,
         };
-        let arrival = ease((p - pos * stagger) / (1. - stagger));
+        let arrival = if enter == Enter::Bloom {
+            ease((p - (pos - 0.5).abs() * 1.3) / 0.35)
+        } else {
+            ease((p - pos * stagger) / (1. - stagger))
+        };
         let mut item = Letter {
             glyph,
+            x: 0.,
             y: 0.,
+            lift: 0.,
             power: arrival,
         };
         if p < 1. && wild {
@@ -170,7 +186,15 @@ impl Motion {
                 }
                 Idle::Jitter => lift += 0.08 * (phase * 21. + pos * 3.).sin(),
             }
-            item.y = -lift * arrival;
+            item.lift = lift * arrival;
+            let distance = (1. - arrival).powi(2);
+            if enter == Enter::Assemble {
+                let angle = (n % 6283) as f32 * 0.001;
+                item.x = angle.cos() * distance;
+                item.y += angle.sin() * distance;
+            } else if enter == Enter::Rain {
+                item.y += -distance + 0.04 * (arrival * std::f32::consts::PI).sin();
+            }
         }
         let f = self.fade;
         if f > 0. {
@@ -183,8 +207,19 @@ impl Motion {
                         }
                         item.power *= 1. - ease((f - noise * 0.24) / 0.76);
                     }
+                    Exit::Shatter => {
+                        let direction = noise * std::f32::consts::TAU;
+                        item.x = direction.cos() * f * f * 0.32;
+                        item.y += direction.sin() * f * f * 0.42;
+                        item.power *= 1. - ease(f);
+                    }
+                    Exit::Wipe => item.power *= 1. - ease((f - pos * 0.75) * 4.),
+                    Exit::Sink => {
+                        item.y += ease(f) * (0.18 + 0.19 * noise);
+                        item.power *= 1. - ease(f);
+                    }
                     Exit::Drift => {
-                        item.y -= ease(f) * (0.09 + noise * 0.05);
+                        item.y -= ease(f) * (0.12 + noise * 0.15);
                         item.power *= 1. - ease(f);
                     }
                 }

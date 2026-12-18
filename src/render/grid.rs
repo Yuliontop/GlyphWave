@@ -127,10 +127,10 @@ impl Grid {
             }
             let lyric = self.lyrics.cells[i];
             if lyric.scroll != 0 && self.ui.cells[i] == Cell::default() {
-                // Both Stage backgrounds use an ASCII ramp. Keep its tile and ink
+                // Keep the scenery tile and ink
                 // in the unused paper channel so letters scroll over it seamlessly.
                 let mut under = out.fg;
-                under[3] = u8::try_from(out.glyph).unwrap_or(0);
+                under[3] = u8::try_from(out.glyph).unwrap_or_else(|_| glyph('*') as u8);
                 *out = lyric;
                 // Carousel foreground is opaque. Its fourth byte carries the
                 // glyph effect without increasing the GPU instance stride.

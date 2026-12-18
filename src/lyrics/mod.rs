@@ -404,8 +404,8 @@ impl Viewer {
             self.carousel.step(delta, clock);
         }
     }
-    pub fn carousel_visible(&self) -> bool {
-        matches!(&*self.view,View::Ready(l) if !self.timing_view || !l.synced)
+    pub fn stage_scene(&mut self, kind: crate::scenes::Kind) {
+        self.stage.scene = Some(kind);
     }
     pub fn intensity(&self, t: Option<f64>) -> f32 {
         if matches!(*self.view, View::Instrumental) {

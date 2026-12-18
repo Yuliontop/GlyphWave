@@ -181,6 +181,8 @@ mod tests {
             song_time: None,
             intensity: 0.,
             reduce_motion: false,
+            reduce_flashing: true,
+            style: Default::default(),
             rng: &mut Pcg32::new(12, 17),
         });
         field.draw(&mut layer);

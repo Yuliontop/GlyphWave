@@ -217,6 +217,7 @@ fn place(line: &Phrase, style: Style, free: &[Rect]) -> Option<Layout> {
 
 #[derive(Default)]
 pub struct Stage {
+    pub scene: Option<crate::scenes::Kind>,
     dims: (usize, usize),
     style: Option<Style>,
     layouts: Vec<Option<Layout>>,
@@ -357,10 +358,26 @@ impl Stage {
                 if t < beat.reveal() {
                     continue;
                 }
+                // Scene choreography belongs to the title card. Keep the reading
+                // column stable during synced and manual lyrics.
+                use crate::scenes::Kind::*;
+                use moves::Exit;
+                let (enter, exit) = match (self.scene, options.style) {
+                    (_, Style::Calm) => (Enter::Ink, Exit::Dissolve),
+                    (Some(Ember), _) => (Enter::Bloom, Exit::Drift),
+                    (Some(Rain), _) => (Enter::Rain, Exit::Sink),
+                    (Some(Tide | Waves), _) => (Enter::Wave, Exit::Sink),
+                    (Some(Drift), _) => (Enter::Assemble, Exit::Shatter),
+                    (Some(Aurora | Field), _) => (Enter::Ink, Exit::Wipe),
+                    (Some(Watcher), _) => (Enter::Bloom, Exit::Dissolve),
+                    (Some(Pond), _) => (Enter::Bloom, Exit::Drift),
+                    (Some(Ridge), _) => (Enter::Assemble, Exit::Wipe),
+                    (None, _) => (beat.enter, beat.exit),
+                };
                 let motion = Motion {
-                    enter: beat.enter,
+                    enter,
                     idle: beat.idle,
-                    exit: beat.exit,
+                    exit,
                     age: t - beat.start,
                     duration: 0.26,
                     fade: fading,
@@ -477,15 +494,16 @@ impl Brush<'_> {
                 let color = faded(ink, self.gain * letter.power);
                 // Four bits encode a continuous upward drift of up to 14/64
                 // of a row. The shader interpolates adjacent source pixels.
-                let lift = (-letter.y * 64.)
+                let (mx, my) = self.offset(&letter);
+                let lift = (letter.lift * 64.)
                     .round()
                     .clamp(0., if scale == 2 { 14. } else { 8. }) as u8;
                 for dy in 0..scale {
                     for dx in 0..scale {
                         let quadrant = if scale == 2 { 4 + dx + dy * 2 } else { 0 };
                         self.write(
-                            (r.x + (i * scale) % r.width + dx) as i32,
-                            (r.y + (i * scale) / r.width + dy) as i32,
+                            (r.x + (i * scale) % r.width + dx) as i32 + mx,
+                            (r.y + (i * scale) / r.width + dy) as i32 + my,
                             letter.glyph,
                             color,
                             quadrant as u8 | (lift << 4),
@@ -495,6 +513,11 @@ impl Brush<'_> {
             }
             first = end;
         }
+    }
+    fn offset(&self, letter: &moves::Letter) -> (i32, i32) {
+        let dx = (letter.x * self.layer.cols as f32).round() as i32;
+        let dy = letter.y * self.layer.rows as f32;
+        (dx, dy.round() as i32)
     }
     fn poster(&mut self, beat: &Beat, face: Face, t: f64) {
         let r = self.rect;
@@ -559,14 +582,19 @@ impl Brush<'_> {
                 if mult == 2 && y % 2 == 1 {
                     ink = moves::light(ink, 0.94);
                 }
-                let Some(letter) = motion.letter(y * w + x, glyph) else {
+                let index = match motion.enter {
+                    Enter::Bloom => {
+                        let d = (u - 0.5).hypot(v - 0.5);
+                        ((0.5 + 0.707 * d) * motion.width as f32) as usize
+                    }
+                    _ => y * w + x,
+                };
+                let Some(letter) = motion.letter(index, glyph) else {
                     continue;
                 };
-                let xx = left + x as i32;
-                let yy = top + y as i32 + letter.y.round().clamp(-1., 1.) as i32;
-                if yy < r.y as i32 - 1 || yy > bottom(r) as i32 {
-                    continue;
-                }
+                let (mx, my) = self.offset(&letter);
+                let xx = left + x as i32 + mx;
+                let yy = top + y as i32 + my;
                 self.write(xx, yy, letter.glyph, faded(ink, power * letter.power), 0);
             }
         }
@@ -599,6 +627,46 @@ mod tests {
             style,
             reduce_motion: false,
             reduce_flashing: true,
+        }
+    }
+    #[test]
+    fn scene_title_moves_settle_and_respect_safe_rows() {
+        let program = choreo::title("Skylight", "Test artist");
+        let score = program.score(Style::Cinematic);
+        for scene in crate::scenes::Kind::ALL {
+            let mut stage = Stage {
+                scene: Some(scene),
+                ..Default::default()
+            };
+            let render = |stage: &mut Stage, t, reduce_motion| {
+                let mut layer = Grid::new(150, 45).lyrics;
+                stage.draw(
+                    &mut layer,
+                    score,
+                    t,
+                    &[],
+                    Options {
+                        reduce_motion,
+                        ..options(score.style)
+                    },
+                    &[],
+                );
+                assert!(
+                    layer.cells[..600]
+                        .iter()
+                        .chain(&layer.cells[41 * 150..])
+                        .all(|c| c.glyph == 0)
+                );
+                layer.cells
+            };
+            let held = render(&mut stage, 1., false);
+            assert!(held.iter().any(|c| c.glyph != 0));
+            for t in [0.15, 0.43, 3.4] {
+                assert_ne!(held, render(&mut stage, t, false));
+                render(&mut stage, t, true);
+            }
+            assert_eq!(held, render(&mut stage, 1., false));
+            assert!(render(&mut stage, 4., false).iter().all(|c| c.glyph == 0))
         }
     }
     #[test]

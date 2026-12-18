@@ -60,7 +60,7 @@ struct Interface {
     menu: Menu,
     dock: ui::dock::Dock,
     lyrics: Option<crate::lyrics::Viewer>,
-    stage: Box<dyn Scene>,
+    stage: scenes::Backdrop,
     media: Option<crate::media::Media>,
     nav: Navigation,
     field: Box<dyn Scene>,
@@ -83,7 +83,7 @@ impl Interface {
                 })
                 .transpose()?,
             dock: Default::default(),
-            stage: scenes::stage_field(),
+            stage: Default::default(),
             media,
             nav: Navigation::default(),
             field: scenes::create("field").expect("Field is built in"),
@@ -159,51 +159,36 @@ impl Interface {
                 song_time,
                 intensity: self.lyrics.as_ref().map_or(0., |l| l.intensity(song_time)),
                 reduce_motion: reduced,
+                reduce_flashing: self
+                    .lyrics
+                    .as_ref()
+                    .is_none_or(|l| l.options.reduce_flashing),
+                style: self
+                    .lyrics
+                    .as_ref()
+                    .map_or(Default::default(), |l| l.options.style),
                 rng: &mut self.rng,
             };
             if stage && let Some(media) = &self.media {
-                if self.dock.waves {
-                    pattern::waves(
-                        &mut grid.background,
-                        0,
-                        grid.ui.rows,
-                        t as f32 * if reduced { 0.165 } else { 0.55 },
-                    );
-                } else {
-                    self.stage.update(&mut ctx);
-                    self.stage.draw(&mut grid.background);
-                }
-                let carousel = self.lyrics.as_ref().is_some_and(|v| v.carousel_visible());
-                let cols = grid.background.cols.max(1);
-                let brightness = (60. + ctx.intensity * 15.) as u16;
-                for row in grid.background.cells.chunks_mut(cols) {
-                    for (x, cell) in row.iter_mut().enumerate() {
-                        let level = if carousel {
-                            let u = x as f32 / cols as f32;
-                            let edge = ((u - 0.42).abs() * 2.0).clamp(0., 1.);
-                            (14. + 47. * edge.powi(3)) as u16
-                        } else {
-                            brightness
-                        };
-                        for (channel, base) in cell.fg[..3].iter_mut().zip([7u16, 12, 25]) {
-                            *channel = if carousel {
-                                (base + u16::from(*channel).saturating_sub(base) * level / 100)
-                                    as u8
-                            } else {
-                                (*channel as u16 * level / 100) as u8
-                            };
-                        }
-                    }
-                }
+                self.stage.update(&mut ctx);
+                self.stage.draw(&mut grid.background);
                 if let Some(lyrics) = &mut self.lyrics {
+                    lyrics.stage_scene(self.stage.kind);
                     lyrics.draw(
                         &mut grid.lyrics,
                         ctx.song_time,
                         t,
                         &self.stage.lyric_zones(),
                     );
-                    self.dock
-                        .draw(&mut grid.ui, media, self.cursor, t, lyrics.options.style);
+                    self.stage.shade(&mut grid.background, &grid.lyrics);
+                    self.dock.draw(
+                        &mut grid.ui,
+                        media,
+                        self.cursor,
+                        t,
+                        lyrics.options.style,
+                        self.stage.name(),
+                    );
                     self.dock.badge(&mut grid.ui, lyrics.badge(t), t);
                 }
             } else {
@@ -356,7 +341,7 @@ impl App {
             }
         }
         if gpu.draw(self.settings.halo)? && self.pacer.presented() && self.settings.show_fps {
-            tracing::info!(fps=format_args!("{:.2}",self.pacer.fps),cap=self.settings.fps,vsync=self.settings.vsync,hz=?self.hz,focused=self.focused,cols=gpu.grid.ui.cols,rows=gpu.grid.ui.rows,"Frame sample");
+            tracing::info!(fps=format_args!("{:.2}",self.pacer.fps),cap=self.settings.fps,vsync=self.settings.vsync,hz=?self.hz,focused=self.focused,cols=gpu.grid.ui.cols,rows=gpu.grid.ui.rows,scene=self.ui.stage.name(),"Frame sample");
         }
         Ok(())
     }
@@ -462,7 +447,11 @@ impl ApplicationHandler for App {
                     let action = if self.ui.nav.screen == Screen::Stage
                         && let Some(m) = &self.ui.media
                     {
-                        if self.ui.dock.style_hit(&gpu.grid.ui, at, t) {
+                        if self.ui.dock.scene_hit(&gpu.grid.ui, at, t) {
+                            self.ui.stage.cycle(self.shift);
+                            self.ui.dock.wake(t);
+                            None
+                        } else if self.ui.dock.style_hit(&gpu.grid.ui, at, t) {
                             self.ui.dock.wake(t);
                             if let Some(message) = self
                                 .ui
@@ -506,6 +495,12 @@ impl ApplicationHandler for App {
                 {
                     let t = self.start.elapsed().as_secs_f64();
                     self.ui.dock.key(m, key, self.shift, t);
+                    if key == KeyB && !event.repeat {
+                        self.ui.stage.cycle(self.shift);
+                        if gpu.grid.ui.cols < 60 {
+                            self.ui.dock.notify(t, self.ui.stage.name());
+                        }
+                    }
                     if matches!(key, ArrowUp | ArrowDown)
                         && let Some(v) = &mut self.ui.lyrics
                     {

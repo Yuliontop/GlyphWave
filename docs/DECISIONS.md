@@ -80,3 +80,12 @@
 - Extend the reading highlight to line-timed lyrics in all three styles. Use the existing syllable-weighted intervals between timestamp anchors. Keep words legible and give the final estimated word up to 180 ms at full brightness before the line ends.
 - Overlap letter fades within each word, then ease the accent to white as the next word lights up. Use a single fade for each word with reduced motion. Keep true word timestamps and the existing eight-second line cap for long gaps.
 - Align size accents and written stutters with the highlighted word. Keep the decorative type-on effect exclusive to fully timestamped lines. Manual reading remains independent of playback.
+
+## Phase 7 · Built-in backgrounds
+
+- Use Midnight Ridge at launch and retain Field and Waves after the eight new scenes. Keep the current menu independent. The stage picker and keyboard share the same ordered list and wrap in both directions.
+- Advance the scene clock by elapsed time scaled by style, motion preference and smoothed lyric intensity. Keep the playback clock independent so changing the scene or style cannot move a lyric cue. Use the existing full-color palette, with warmer fire and lantern highlights.
+- Reserve preferred zones for title cards. Keep the approved carousel stable and feather a darker reading area around the actual text. Limit Assemble, Rain, Bloom, Shatter, Wipe and Sink to title cards. Calm and reduced motion use gentle fades.
+- Use the existing glyph atlas and grid. The fire steps a heat field at fixed intervals. Other scenes use time-dependent functions, bounded events and stable procedural samples. Render all scenery locally with no new assets or network calls.
+
+[Controls and measurements](CHECKPOINT-7.md)

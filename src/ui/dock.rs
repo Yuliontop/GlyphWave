@@ -142,7 +142,6 @@ pub struct Dock {
     pending_seek: Option<(std::time::Instant, f64)>,
     active: f64,
     toast: Option<(String, f64)>,
-    pub waves: bool,
     pub auto_hide: bool,
 }
 
@@ -205,6 +204,7 @@ impl Dock {
             return true;
         }
         self.style_hit(ui, p, t)
+            || self.scene_hit(ui, p, t)
             || layout
                 .hit(p)
                 .is_some_and(|target| target.enabled(m.controls()))
@@ -251,12 +251,6 @@ impl Dock {
         use KeyCode::*;
         self.wake(t);
         match key {
-            KeyB => {
-                self.waves = !self.waves;
-                let direction = if shift { "←" } else { "→" };
-                let name = if self.waves { "Waves" } else { "Field" };
-                self.notify(t, format!("{direction}  {name}"));
-            }
             Space => self.send(m, Command::PlayPause, t),
             KeyN => self.send(m, Command::Next, t),
             KeyP => self.send(m, Command::Previous, t),
@@ -296,6 +290,17 @@ impl Dock {
             ui.text(x, layout.bar.y, text, LILAC, PANEL);
         }
     }
+    fn scene_rect(ui: &GridLayer) -> Rect {
+        Rect {
+            x: ui.cols.saturating_sub(24) / 2,
+            y: 1,
+            width: 21,
+            height: if ui.cols >= 60 && ui.rows >= 10 { 3 } else { 0 },
+        }
+    }
+    pub fn scene_hit(&self, ui: &GridLayer, point: Point, t: f64) -> bool {
+        self.visible(t) && self.drag.is_none() && Self::scene_rect(ui).contains(point)
+    }
     fn style_rect(ui: &GridLayer) -> Rect {
         Rect {
             x: ui.cols.saturating_sub(19),
@@ -314,6 +319,7 @@ impl Dock {
         cursor: Option<Point>,
         t: f64,
         style: crate::config::Style,
+        scene: &str,
     ) {
         if ui.rows < 3 || ui.cols < 12 {
             return;
@@ -353,6 +359,15 @@ impl Dock {
                 (DIM, CLEAR)
             };
             ui.text(l.back.x, l.back.y + 1, super::back(ui.cols).1, ink, bg);
+        }
+        let r = Self::scene_rect(ui);
+        if r.height > 0 {
+            let (ink, bg) = if cursor.is_some_and(|p| self.scene_hit(ui, p, t)) {
+                (PANEL, MINT)
+            } else {
+                (DIM, CLEAR)
+            };
+            ui.text(r.x, r.y + 1, &format!("[ B ]  {scene:14}"), ink, bg);
         }
         let r = Self::style_rect(ui);
         if r.height > 0 {
