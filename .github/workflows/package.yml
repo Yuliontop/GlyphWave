@@ -1,0 +1,52 @@
+name: Build release bundles
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+permissions:
+  contents: read
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-22.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      - run: rustup default stable
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - name: Build Windows installer and portable ZIP
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Invoke-WebRequest https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314-binaries.zip -OutFile wix.zip
+          if ((Get-FileHash wix.zip).Hash -ne '6AC824E1642D6F7277D0ED7EA09411A508F6116BA6FAE0AA5F2C7DAA2FF43D31') { throw 'Unexpected WiX archive' }
+          Expand-Archive wix.zip wix
+          ./packaging/windows.ps1 -Wix ./wix
+      - if: runner.os != 'Windows'
+        run: cargo install cargo-bundle --locked
+      - name: Build Debian package
+        if: runner.os == 'Linux'
+        run: |
+          cargo bundle --release --format deb
+          dpkg-deb --contents target/release/bundle/deb/*.deb
+      - name: Build macOS application
+        if: runner.os == 'macOS'
+        run: |
+          cargo bundle --release --format osx
+          cd target/release/bundle/osx
+          codesign --force --sign - GlyphWave.app
+          codesign --verify --strict GlyphWave.app
+          ditto -c -k --keepParent GlyphWave.app GlyphWave-macOS.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GlyphWave-${{ runner.os }}-${{ runner.arch }}
+          if-no-files-found: error
+          path: |
+            target/bundle/*.msi
+            target/bundle/*.zip
+            target/release/bundle/deb/*.deb
+            target/release/bundle/osx/*.zip

@@ -4,6 +4,11 @@ mod linux_mpris;
 #[cfg(target_os = "macos")]
 mod macos_remote;
 mod mock;
+
+#[cfg(test)]
+pub(crate) async fn demo_track() -> TrackInfo {
+    mock::Mock::new().snapshot().await.unwrap().unwrap().track
+}
 #[cfg(feature = "spotify")]
 mod spotify_api;
 #[cfg(windows)]
@@ -495,16 +500,19 @@ impl Media {
                 .try_send(Request(self.generation(), Operation::Offset(delta)))
                 .is_ok()
     }
-    pub fn status(&self, width: usize) -> String {
+    pub fn status(&self, width: usize, text: &mut String) {
+        use std::fmt::Write;
+        text.clear();
         let Some(r) = &self.current.report else {
-            return if self.current.unavailable {
+            text.push_str(if self.current.unavailable {
                 "○ Media session unavailable"
             } else if width >= 46 {
                 "○ Nothing playing yet  ─  Start a song anywhere"
             } else {
                 "○ Nothing playing yet"
-            }
-            .into();
+            });
+            clip(text, width);
+            return;
         };
         let tr = &r.track;
         let state = if r.state.playing { "●" } else { "○ Paused" };
@@ -513,43 +521,60 @@ impl Media {
         } else {
             self.clock.now()
         };
-        let mut time = timestamp(position);
+        write!(text, "{state}  {}", timestamp(position)).unwrap();
         if tr.duration > 0. && width > 45 {
-            time.push_str(&format!(" / {}", timestamp(tr.duration)));
+            write!(text, " / {}", timestamp(tr.duration)).unwrap();
         }
         let title = if tr.title.is_empty() {
             "Unknown track"
         } else {
             tr.title.as_str()
         };
-        let mut text = if width < 60 {
-            format!("{state}  {time}  {title}")
-        } else {
-            format!("{state}  {time}  │  {}  ·  {title}", tr.source)
-        };
+        if width >= 60 {
+            write!(text, "  │  {}  ·", tr.source).unwrap();
+        }
+        text.push_str("  ");
+        text.push_str(title);
         if !tr.artist.is_empty() && width >= 40 {
             text.push_str("  ─  ");
             text.push_str(&tr.artist);
         }
-        text = text.replace(['\r', '\n', '\t'], " ");
-        if width < 3 {
-            return text.chars().take(width).collect();
+        if text.contains(['\r', '\n', '\t']) {
+            *text = text.replace(['\r', '\n', '\t'], " ");
         }
-        if text.chars().count() > width {
-            text = text.chars().take(width - 3).collect();
-            text.push_str("...");
-        }
-        text
+        clip(text, width)
     }
 }
-pub fn timestamp(seconds: f64) -> String {
+pub fn clip(text: &mut String, width: usize) {
+    if text.len() <= width || text.chars().nth(width).is_none() {
+        return;
+    }
+    let keep = if width < 3 { width } else { width - 3 };
+    text.truncate(text.char_indices().nth(keep).unwrap().0);
+    if width >= 3 {
+        text.push_str("...")
+    }
+}
+pub fn timestamp(seconds: f64) -> impl std::fmt::Display {
     let s = seconds as u64;
-    format!("{}:{:02}", s / 60, s % 60)
+    std::fmt::from_fn(move |f| write!(f, "{}:{:02}", s / 60, s % 60))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn clipping_reuses_storage_and_respects_unicode() {
+        let mut line = String::from("星🌊abcdef");
+        let original = line.as_ptr();
+        clip(&mut line, 5);
+        assert_eq!(line, "星🌊...");
+        clip(&mut line, 1);
+        assert_eq!(line, "星");
+        clip(&mut line, 0);
+        assert!(line.is_empty());
+        assert_eq!(original, line.as_ptr());
+    }
     #[tokio::test]
     async fn lyric_delay_leaves_position_alone_and_survives_title_cleanup() {
         let mut player = mock::Mock::new();
@@ -603,16 +628,19 @@ mod tests {
         });
         media.poll();
         assert_eq!(media.song_time(), Some(19.75));
-        let text = media.status(80);
+        let mut text = String::new();
+        media.status(80, &mut text);
         assert!(text.contains("Paused") && text.contains("0:20") && text.contains("Night Signal"));
-        assert!(media.status(28).chars().count() <= 28);
+        media.status(28, &mut text);
+        assert!(text.chars().count() <= 28);
         mock.command(Command::Next).await.unwrap();
         tx.send_replace(Feed {
             report: mock.snapshot().await.unwrap(),
             ..Default::default()
         });
         media.poll();
-        assert!(media.status(80).contains("Blue Hour"));
+        media.status(80, &mut text);
+        assert!(text.contains("Blue Hour"));
         assert_eq!(media.song_time(), Some(0.));
         tx.send_replace(Feed::default());
         media.poll();

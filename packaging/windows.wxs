@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*" Name="GlyphWave" Language="1033" Version="$(var.Version)"
+           Manufacturer="GlyphWave" UpgradeCode="B9BC94C1-DC38-466E-9144-B2D75B0D4301">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perUser" Platform="x64" />
+    <MajorUpgrade DowngradeErrorMessage="A newer GlyphWave version is installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="GlyphWave.ico" SourceFile="assets\glyphwave.ico" />
+    <Property Id="ARPPRODUCTICON" Value="GlyphWave.ico" />
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramMenuFolder" />
+      <Directory Id="LocalAppDataFolder">
+        <Directory Id="INSTALLDIR" Name="GlyphWave">
+          <Component Id="App" Guid="65293F03-3B22-4515-A59A-A5140C86D195" Win64="yes">
+            <File Id="Executable" Source="$(var.Binary)" Name="GlyphWave.exe">
+              <Shortcut Id="StartMenu" Name="GlyphWave" Directory="ProgramMenuFolder"
+                        Icon="GlyphWave.ico" WorkingDirectory="INSTALLDIR" Advertise="no" />
+            </File>
+            <File Id="FontLicense" Source="assets\fonts\OFL.txt" />
+            <File Id="BannerCredits" Source="assets\figlet\LICENSES.md" />
+            <RemoveFolder Id="RemoveAppDir" On="uninstall" Directory="INSTALLDIR" />
+            <RegistryValue Root="HKCU" Key="Software\GlyphWave" Name="Installed"
+                           Type="integer" Value="1" KeyPath="yes" />
+          </Component>
+        </Directory>
+      </Directory>
+    </Directory>
+    <Feature Id="Main" Title="GlyphWave" Level="1"><ComponentRef Id="App" /></Feature>
+  </Product>
+</Wix>

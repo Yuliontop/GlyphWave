@@ -416,6 +416,39 @@ mod tests {
     fn sheet(text: &str) -> Lyrics {
         lrc::parse(text, 180., Source::Embedded).unwrap()
     }
+    #[tokio::test]
+    async fn mock_song_matches_at_30_and_240_fps_for_a_minute() {
+        let track = crate::media::demo_track().await;
+        let lyrics = lrc::parse(
+            track.embedded_lrc.unwrap(),
+            track.duration,
+            Source::Embedded,
+        )
+        .unwrap();
+        let mut slow = Carousel::default();
+        let mut fast = Carousel::default();
+        let mut a = Grid::new(96, 32).lyrics;
+        let mut b = Grid::new(96, 32).lyrics;
+        let mut visible = 0;
+        for tick in 0..=60 * 240 {
+            b.cells.fill(Cell::default());
+            fast.draw(&mut b, &lyrics, tick as f64 / 240., options(), &[], &[]);
+            if tick % 8 == 0 {
+                a.cells.fill(Cell::default());
+                slow.draw(
+                    &mut a,
+                    &lyrics,
+                    (tick / 8) as f64 / 30.,
+                    options(),
+                    &[],
+                    &[],
+                );
+                assert!(a.cells == b.cells, "carousel diverged at tick {tick}");
+                visible += usize::from(a.cells.iter().any(|cell| cell.glyph != 0));
+            }
+        }
+        assert!(visible > 900);
+    }
     fn frame(c: &mut Carousel, l: &Lyrics, t: f64) -> GridLayer {
         let mut layer = Grid::new(112, 42).lyrics;
         c.draw(&mut layer, l, t, options(), &[], &[]);

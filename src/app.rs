@@ -192,6 +192,9 @@ impl Interface {
                 self.field.update(&mut ctx);
                 self.field.draw(&mut grid.background);
                 self.menu.draw(&mut grid.ui, t, self.media.as_ref());
+                if !settings.welcome_seen {
+                    self.menu.welcome(&mut grid.ui, settings.reduce_flashing);
+                }
             }
         } else {
             grid.background
@@ -290,8 +293,11 @@ impl App {
         })
     }
     fn init(&mut self, events: &ActiveEventLoop) -> Result<()> {
+        let icon = image::load_from_memory(include_bytes!("../assets/glyphwave.png"))?.into_rgba8();
+        let (w, h) = icon.dimensions();
         let attrs = Window::default_attributes()
-            .with_title("Glyphwave")
+            .with_window_icon(Some(winit::window::Icon::from_rgba(icon.into_raw(), w, h)?))
+            .with_title("GlyphWave")
             .with_inner_size(PhysicalSize::new(1200, 720))
             .with_resizable(true);
         let window = Arc::new(events.create_window(attrs)?);
@@ -557,6 +563,9 @@ impl ApplicationHandler for App {
                         self.ui.hit(&gpu.grid, at)
                     };
                     if let Some(action) = action {
+                        if self.ui.nav.screen == Screen::Menu {
+                            self.settings.welcome_seen = true;
+                        }
                         self.ui.activate(events, action);
                         gpu.window.set_cursor(winit::window::CursorIcon::Default);
                     } else if self.ui.nav.screen == Screen::Settings {
@@ -597,6 +606,9 @@ impl ApplicationHandler for App {
                     && !self.shift
                     && let Some(action) = self.ui.key(key)
                 {
+                    if self.ui.nav.screen == Screen::Menu {
+                        self.settings.welcome_seen = true;
+                    }
                     self.ui.activate(events, action);
                     return;
                 }

@@ -10,6 +10,7 @@ use crate::{
     },
     scenes::{Point, Rect},
 };
+use std::fmt::Write;
 use winit::keyboard::KeyCode;
 
 const PANEL: Color = [15, 24, 43, 255];
@@ -138,6 +139,7 @@ impl Layout {
 
 #[derive(Default)]
 pub struct Dock {
+    scratch: String,
     drag: Option<f64>,
     pending_seek: Option<(std::time::Instant, f64)>,
     active: f64,
@@ -313,7 +315,7 @@ impl Dock {
         self.visible(t) && self.drag.is_none() && Self::style_rect(ui).contains(point)
     }
     pub fn draw(
-        &self,
+        &mut self,
         ui: &mut GridLayer,
         m: &Media,
         cursor: Option<Point>,
@@ -367,7 +369,9 @@ impl Dock {
             } else {
                 (DIM, CLEAR)
             };
-            ui.text(r.x, r.y + 1, &format!("[ B ]  {scene:14}"), ink, bg);
+            self.scratch.clear();
+            write!(self.scratch, "[ B ]  {scene:14}").unwrap();
+            ui.text(r.x, r.y + 1, &self.scratch, ink, bg);
         }
         let r = Self::style_rect(ui);
         if r.height > 0 {
@@ -376,13 +380,9 @@ impl Dock {
             } else {
                 (DIM, CLEAR)
             };
-            ui.text(
-                r.x,
-                r.y + 1,
-                &format!("[ C ]  {:9}", style.label()),
-                ink,
-                bg,
-            );
+            self.scratch.clear();
+            write!(self.scratch, "[ C ]  {:9}", style.label()).unwrap();
+            ui.text(r.x, r.y + 1, &self.scratch, ink, bg);
         }
         ui.cells[l.bar.y * ui.cols..].fill(Cell::new(' ', WHITE, PANEL));
         for (target, r) in l.buttons {
@@ -435,18 +435,22 @@ impl Dock {
             );
         }
         if l.time < l.title {
-            let total = if duration > 0. {
-                timestamp(duration)
+            let buf = &mut self.scratch;
+            buf.clear();
+            write!(buf, "{}", timestamp(pos)).unwrap();
+            let split = buf.len();
+            buf.push_str(" / ");
+            if duration > 0. {
+                write!(buf, "{}", timestamp(duration)).unwrap()
             } else {
-                "--:--".into()
-            };
-            let elapsed = timestamp(pos);
-            let time = format!("{elapsed} / {total}");
-            ui.text(l.time, y, &fit(&time, 13), DIM, PANEL);
+                buf.push_str("--:--")
+            }
+            crate::media::clip(buf, 13);
+            ui.text(l.time, y, buf, DIM, PANEL);
             ui.text(
                 l.time,
                 y,
-                &fit(&elapsed, 13),
+                &buf[..split.min(buf.len())],
                 if self.drag.is_some() { MINT } else { WHITE },
                 PANEL,
             );
@@ -459,13 +463,21 @@ impl Dock {
             } else {
                 &tr.title
             };
-            let full = if tr.artist.is_empty() || title.chars().count() + 7 > l.title_width {
-                title.into()
+            let buf = &mut self.scratch;
+            buf.clear();
+            buf.extend(title.chars().take(l.title_width + 1).map(clean));
+            if !tr.artist.is_empty() && buf.chars().count() + 7 <= l.title_width {
+                ui.text(l.title, y, buf, WHITE, PANEL);
+                let start = buf.chars().count();
+                buf.clear();
+                buf.push_str(" — ");
+                buf.extend(tr.artist.chars().take(l.title_width - start).map(clean));
+                crate::media::clip(buf, l.title_width - start);
+                ui.text(l.title + start, y, buf, LILAC, PANEL);
             } else {
-                format!("{title} — {}", tr.artist)
-            };
-            ui.text(l.title, y, &fit(&full, l.title_width), LILAC, PANEL);
-            ui.text(l.title, y, &fit(title, l.title_width), WHITE, PANEL);
+                crate::media::clip(buf, l.title_width);
+                ui.text(l.title, y, buf, WHITE, PANEL);
+            }
         }
         if l.bar.y == 0 {
             return;
@@ -482,7 +494,7 @@ impl Dock {
                 format!("{} unavailable", label.split("  ").next().unwrap_or(label))
             } else if target == Seek {
                 let seconds = self.drag.or_else(|| l.seek(m, cursor?.0)).unwrap_or(pos);
-                timestamp(seconds)
+                timestamp(seconds).to_string()
             } else {
                 label.into()
             };
@@ -497,12 +509,11 @@ impl Dock {
     }
 }
 
+fn clean(c: char) -> char {
+    if c.is_control() { ' ' } else { c }
+}
 fn fit(s: &str, width: usize) -> String {
-    let mut result: String = s
-        .chars()
-        .take(width + 1)
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
+    let mut result: String = s.chars().take(width + 1).map(clean).collect();
     if result.chars().count() > width {
         result = result.chars().take(width.saturating_sub(3)).collect();
         result.push_str("...");

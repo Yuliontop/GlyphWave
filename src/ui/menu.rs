@@ -35,6 +35,7 @@ struct Layout {
 }
 
 pub struct Menu {
+    status: String,
     title: Banner,
     list: AsciiList<3>,
 }
@@ -52,6 +53,7 @@ impl Menu {
             })
         };
         Ok(Self {
+            status: String::new(),
             title: Banner::new(&menu_font()?, "GlyphWave", false)?,
             list: AsciiList {
                 buttons: [
@@ -116,7 +118,7 @@ impl Menu {
         self.list.selected = i;
         Some(ITEMS[i])
     }
-    pub fn draw(&self, ui: &mut GridLayer, t: f64, media: Option<&crate::media::Media>) {
+    pub fn draw(&mut self, ui: &mut GridLayer, t: f64, media: Option<&crate::media::Media>) {
         let (w, h) = (ui.cols, ui.rows);
         let layout = self.layout(w, h);
         let x = layout.left;
@@ -142,11 +144,11 @@ impl Menu {
             } else {
                 w.saturating_sub(2 * x)
             };
-            let status = media.status(available);
+            media.status(available, &mut self.status);
             ui.text(
                 x,
                 layout.status,
-                &status,
+                &self.status,
                 if media.playing() {
                     super::widgets::MINT
                 } else {
@@ -164,6 +166,50 @@ impl Menu {
                 DIM,
                 [7, 12, 25, 235],
             );
+        }
+    }
+    pub fn welcome(&self, ui: &mut GridLayer, reduced: bool) {
+        let layout = self.layout(ui.cols, ui.rows);
+        let x = layout.left;
+        let width = ui.cols.saturating_sub(2 * x);
+        if ui.rows < 9 || width < 18 {
+            return;
+        }
+        let label = if reduced {
+            "Reduce flashing ON"
+        } else {
+            "Reduce flashing OFF"
+        };
+        let bg = [7, 12, 25, 246];
+        let y = layout.title_y
+            + if layout.large_title {
+                self.title.lines.len() + 2
+            } else {
+                2
+            };
+        if y + 3 < layout.buttons[0].y && width >= 49 {
+            ui.text(x, y, label, super::widgets::MINT, bg);
+            ui.text(
+                x,
+                y + 1,
+                "Change this in Settings → Accessibility.",
+                WHITE,
+                bg,
+            );
+            ui.text(
+                x,
+                y + 3,
+                "Play a song, then choose Start Listening.",
+                WHITE,
+                bg,
+            );
+        } else {
+            ui.cells[layout.status * ui.cols..(layout.status + 1) * ui.cols]
+                .fill(Cell::new(' ', WHITE, CLEAR));
+            ui.text(x, layout.status, label, super::widgets::MINT, bg);
+            if width >= 46 {
+                ui.text(x + 20, layout.status, "Settings → Accessibility", WHITE, bg);
+            }
         }
     }
     fn draw_title(&self, ui: &mut GridLayer, left: usize, y: usize) {
@@ -233,6 +279,7 @@ mod tests {
         for w in [0, 1, 9, 59, 60, 90, 100, 240] {
             for h in 0..40 {
                 menu.draw(&mut Grid::new(w, h).ui, 1., None);
+                menu.welcome(&mut Grid::new(w, h).ui, true);
             }
         }
     }

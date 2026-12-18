@@ -36,3 +36,13 @@ Windows checks covered the source picker with a real browser session, saving a p
 Linux x86-64 and Apple Silicon macOS passed cross-target Clippy checks with all features. Native execution and live Spotify account playback remain hardware and account checks. The boxes above are manual acceptance steps.
 
 The Windows release build ran at 236.7–240.1 FPS in a short 1920×1080 silent mock test with Wild lyrics, album art, a 240 FPS cap and VSync off. Process CPU time averaged about 1.33 ms per frame over 5.1 seconds. Paused and unfocused, it dropped to 10 FPS with an 83.1 MB working set. These measurements are local to the test machine.
+
+## Phase 11 release checks
+
+On Windows, open a fresh profile with `--mock --config first-run.toml`. Confirm the menu says Reduce flashing ON. Choose Start Listening, open Settings, then return to the menu. The welcome message should be gone and the setting should remain on. Relaunch with the same profile to verify persistence. An existing profile with reduced flashing disabled must keep that choice.
+
+The Windows release was exercised with silent mock playback and isolated settings. The first menu, lyrics, settings page and return to the menu were captured. The version resource reports 1.0.0. The MSI and ZIP were unpacked and their executable hashes compared to the standard build. Installation, upgrade and removal still need a clean Windows profile. Verify the Start menu shortcut, app icon, launch and retention of user settings after removal.
+
+With the same 1080p Wild album art workload used in Phase 10, a 5.11 second sample used 1,484 ms of process CPU time. At approximately 237 frames per second this is about 1.23 ms of CPU time per frame. Idle working set was 81.5 MB with playback paused and focus lost. Measurements include scheduling noise. The headless carousel test compares every matching frame at 30 and 240 FPS over 60 seconds of mock lyrics.
+
+On Linux, unpack the tarball and launch `./glyphwave --mock` from its directory. On a Mac, build the app bundle using the README and launch from Finder. Check icons, fonts, native file dialogs, first launch and the playback matrix above.
