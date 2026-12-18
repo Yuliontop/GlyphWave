@@ -69,7 +69,7 @@ struct Interface {
     last: f64,
 }
 impl Interface {
-    fn new(media: Option<crate::media::Media>) -> Result<Self> {
+    fn new(media: Option<crate::media::Media>, settings: &Settings) -> Result<Self> {
         Ok(Self {
             menu: Menu::new()?,
             lyrics: media
@@ -77,6 +77,7 @@ impl Interface {
                 .map(|_| {
                     crate::lyrics::Viewer::new(
                         std::env::args_os().any(|arg| arg == "--offline" || arg == "--mock"),
+                        settings,
                     )
                 })
                 .transpose()?,
@@ -130,6 +131,11 @@ impl Interface {
         self.last = t;
         if self.nav.screen != Screen::Settings {
             let stage = self.nav.screen == Screen::Stage;
+            let song_time = self.media.as_ref().and_then(|m| self.dock.song_time(m));
+            let reduced = self
+                .lyrics
+                .as_ref()
+                .is_some_and(|l| l.options.reduce_motion);
             let mut ctx = SceneCtx {
                 t,
                 dt,
@@ -137,26 +143,47 @@ impl Interface {
                 rows: grid.ui.rows as u16,
                 cursor: self.cursor,
                 cursor_velocity: velocity,
-                song_time: self.media.as_ref().and_then(|m| self.dock.song_time(m)),
-                intensity: 0.,
-                reduce_motion: false,
+                song_time,
+                intensity: self.lyrics.as_ref().map_or(0., |l| l.intensity(song_time)),
+                reduce_motion: reduced,
                 rng: &mut self.rng,
             };
             if stage && let Some(media) = &self.media {
                 if self.dock.waves {
-                    pattern::waves(&mut grid.background, 0, grid.ui.rows, t as f32 * 0.55);
+                    pattern::waves(
+                        &mut grid.background,
+                        0,
+                        grid.ui.rows,
+                        t as f32 * if reduced { 0.165 } else { 0.55 },
+                    );
                 } else {
                     self.stage.update(&mut ctx);
                     self.stage.draw(&mut grid.background);
                 }
+                let brightness = (60. + ctx.intensity * 15.) as u16;
                 for cell in &mut grid.background.cells {
                     for channel in &mut cell.fg[..3] {
-                        *channel = (*channel as u16 * 3 / 5) as u8;
+                        *channel = (*channel as u16 * brightness / 100) as u8;
                     }
                 }
-                if let Some(lyrics) = &self.lyrics {
-                    lyrics.draw(&mut grid.lyrics, ctx.song_time);
-                    self.dock.draw(&mut grid.ui, media, self.cursor, t);
+                if let Some(lyrics) = &mut self.lyrics {
+                    lyrics.draw(
+                        &mut grid.lyrics,
+                        ctx.song_time,
+                        t,
+                        &self.stage.lyric_zones(),
+                    );
+                    let shift = lyrics.shake(ctx.song_time);
+                    if shift != 0 && grid.lyrics.cols >= 60 {
+                        for layer in [&mut grid.background, &mut grid.lyrics] {
+                            let offset = shift.rem_euclid(layer.cols as i32) as usize;
+                            for row in layer.cells.chunks_mut(layer.cols) {
+                                row.rotate_right(offset);
+                            }
+                        }
+                    }
+                    self.dock
+                        .draw(&mut grid.ui, media, self.cursor, t, lyrics.options.style);
                     self.dock.badge(&mut grid.ui, lyrics.badge(t), t);
                 }
             } else {
@@ -215,7 +242,7 @@ impl App {
                 settings.lyric_offset_ms,
             )?)
         };
-        let mut ui = Interface::new(media)?;
+        let mut ui = Interface::new(media, &settings)?;
         ui.dock.auto_hide = settings.auto_hide_dock;
         Ok(Self {
             ui,
@@ -395,7 +422,20 @@ impl ApplicationHandler for App {
                     let action = if self.ui.nav.screen == Screen::Stage
                         && let Some(m) = &self.ui.media
                     {
-                        self.ui.dock.press(&gpu.grid.ui, m, at, t)
+                        if self.ui.dock.style_hit(&gpu.grid.ui, at, t) {
+                            self.ui.dock.wake(t);
+                            if let Some(message) = self
+                                .ui
+                                .lyrics
+                                .as_mut()
+                                .and_then(|v| v.control(KeyCode::KeyC))
+                            {
+                                self.ui.dock.notify(t, message);
+                            }
+                            None
+                        } else {
+                            self.ui.dock.press(&gpu.grid.ui, m, at, t)
+                        }
                     } else {
                         self.ui.hit(&gpu.grid, at)
                     };
@@ -424,9 +464,16 @@ impl ApplicationHandler for App {
                 if self.ui.nav.screen == Screen::Stage
                     && let Some(m) = &self.ui.media
                 {
-                    self.ui
-                        .dock
-                        .key(m, key, self.shift, self.start.elapsed().as_secs_f64());
+                    let t = self.start.elapsed().as_secs_f64();
+                    self.ui.dock.key(m, key, self.shift, t);
+                    if let Some(message) = self
+                        .ui
+                        .lyrics
+                        .as_mut()
+                        .and_then(|viewer| viewer.control(key))
+                    {
+                        self.ui.dock.notify(t, message);
+                    }
                     if matches!(key, KeyF | F11) {
                         let fullscreen = gpu
                             .window

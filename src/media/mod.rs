@@ -528,7 +528,13 @@ mod tests {
         for w in 1..160 {
             for h in [1, 3, 5, 10, 20] {
                 let mut layer = Grid::new(w, h).ui;
-                dock.draw(&mut layer, &media, Some((5., h as f32 - 1.)), 10.);
+                dock.draw(
+                    &mut layer,
+                    &media,
+                    Some((5., h as f32 - 1.)),
+                    10.,
+                    crate::config::Style::Cinematic,
+                );
             }
         }
     }

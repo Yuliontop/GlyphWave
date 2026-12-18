@@ -14,7 +14,7 @@ use rand_pcg::Pcg32;
 
 pub type Point = (f32, f32);
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Rect {
     pub x: usize,
     pub y: usize,

@@ -45,3 +45,11 @@
 - Cache the raw provider payload, including the normalized key for collision checks. Keep creation time in JSON and update file modification time for LRU eviction. A cache-only flag allows offline playback. Mock lyrics bypass the provider.
 - Interpret positive LRC file offsets as displaying earlier. Per-track and global user adjustments remain on the display clock. Keep the selected word visible through a pending seek and reuse the existing protections against empty Windows reports.
 - Keep the preview at regular cell size with a mint highlight. Render extra lyric characters in a bounded extension of the existing atlas, built off the render thread. Continue to use one GPU draw call.
+
+## Phase 6
+
+- Prepare three deterministic scores on the lyrics worker. Cache the FIGlet art for each distinct hero and share it across styles. Rebuild layout in song order on a seek, resize or style change. The same track, time, style and window size produce the same lyric frame.
+- Give an impact word following an article one extra point when only line timing is available. This lets “the beat” stand out in the example even without an explicit hold. Treat repeated lines as chorus candidates. Use the calm score for plain, unsynced text.
+- Reserve rectangles for complete phrases, including chunks yet to enter. With at most two live phrases, the free regions above, below and beside the previous rectangle suffice. Prefer a smaller face if a large one would use the last transition row. If space runs out, retire the older phrase first. If a single phrase cannot fit at regular size, prioritize the current chunk.
+- Store double-resolution ASCII in the existing atlas. A flag identifies each quadrant and a small vertical offset animates letters between rows. Custom characters use the existing overflow slots. Stage shake moves the scene and lyrics together while the controls stay fixed.
+- Default to Cinematic with Reduce flashing enabled. The brief landing accent peaks at 18% above the resting color in this mode. Normal playback places heroes at least four seconds apart, or two seconds in Wild. Reduce motion removes the accent, shake and idle movement. The controls change this session only. Keep the timing view on F2 for checking lyric offsets.

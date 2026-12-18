@@ -3,6 +3,29 @@ use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::{fs, io::ErrorKind, path::Path};
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Style {
+    Calm,
+    #[default]
+    Cinematic,
+    Wild,
+}
+
+impl Style {
+    pub const ALL: [Self; 3] = [Self::Calm, Self::Cinematic, Self::Wild];
+    pub fn next(self) -> Self {
+        Self::ALL[(self as usize + 1) % 3]
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Calm => "Calm",
+            Self::Cinematic => "Cinematic",
+            Self::Wild => "Wild",
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default)]
 pub struct Settings {
@@ -14,6 +37,9 @@ pub struct Settings {
     pub auto_hide_dock: bool,
     pub halo: u8,
     pub reduce_flashing: bool,
+    pub reduce_motion: bool,
+    pub lyric_style: Style,
+    pub impact_words: Vec<String>,
     pub lyric_offset_ms: i32,
 }
 
@@ -28,6 +54,13 @@ impl Default for Settings {
             auto_hide_dock: false,
             halo: 60,
             reduce_flashing: true,
+            reduce_motion: false,
+            lyric_style: Style::Cinematic,
+            impact_words: "beat drop fire burn heart love feel scream run fly die never forever \
+                           light dark gone boom bass alive thunder stars night wild rise fall dream"
+                .split_whitespace()
+                .map(String::from)
+                .collect(),
             lyric_offset_ms: 0,
         }
     }

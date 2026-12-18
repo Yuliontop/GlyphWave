@@ -107,8 +107,13 @@ async fn load(
 }
 
 type Job = (u64, Option<TrackInfo>);
-type Answer = (u64, Arc<View>, Arc<[char]>);
-fn symbols(view: &View) -> Arc<[char]> {
+struct Answer {
+    id: u64,
+    view: Arc<View>,
+    extra: Arc<[char]>,
+    program: Option<Arc<choreo::Program>>,
+}
+fn symbols(view: &View, track: &TrackInfo) -> Arc<[char]> {
     use crate::render::atlas::{EXTRA_LIMIT, glyph};
     let mut chars = std::collections::BTreeSet::new();
     if let View::Ready(lyrics) = view {
@@ -126,10 +131,27 @@ fn symbols(view: &View) -> Arc<[char]> {
                 }
             }
         }
+    } else if matches!(view, View::Instrumental | View::Missing) {
+        for c in track
+            .title
+            .chars()
+            .take(44)
+            .chain(track.artist.chars().take(44))
+            .map(display)
+        {
+            if !c.is_ascii() && glyph(c) == glyph('?') {
+                chars.insert(c);
+            }
+        }
     }
     chars.into_iter().collect()
 }
-async fn worker(mut rx: watch::Receiver<Job>, tx: watch::Sender<Answer>, offline: bool) {
+async fn worker(
+    mut rx: watch::Receiver<Job>,
+    tx: watch::Sender<Answer>,
+    offline: bool,
+    impact: std::collections::HashSet<String>,
+) {
     let cache = cache::Cache::system();
     let mut api = if offline {
         None
@@ -150,14 +172,25 @@ async fn worker(mut rx: watch::Receiver<Job>, tx: watch::Sender<Answer>, offline
                 if let View::Ready(l)=&view{
                     tracing::info!(source=?l.source,language=?l.language,synced=l.synced,lines=l.lines.len(),word_timing=l.lines.iter().flat_map(|line|&line.words).any(|word|word.timed),"Lyrics ready");
                 }
-                let extra=symbols(&view);
-                if tx.send((generation,Arc::new(view),extra)).is_err(){break;}
+                let extra=symbols(&view,&track);
+                let key=format!("{}|{}|{:.0}",track.artist,track.title,track.duration);
+                let program=match &view{
+                    View::Ready(l)=>Some(choreo::prepare(l,&key,&impact)),
+                    View::Instrumental | View::Missing if !track.title.trim().is_empty()=>Some(choreo::title(&track.title,&track.artist)),
+                    _=>None,
+                }.map(Arc::new);
+                if tx.send(Answer{id:generation,view:Arc::new(view),extra,program}).is_err(){break;}
             }
         }
     }
 }
 
 pub struct Viewer {
+    program: Option<Arc<choreo::Program>>,
+    stage: stage::Stage,
+    intro: Option<f64>,
+    pub options: moves::Options,
+    timing_view: bool,
     jobs: watch::Sender<Job>,
     ready: watch::Receiver<Answer>,
     generation: u64,
@@ -166,9 +199,19 @@ pub struct Viewer {
     pub wanted: Arc<[char]>,
 }
 impl Viewer {
-    pub fn new(offline: bool) -> Result<Self> {
+    pub fn new(offline: bool, settings: &crate::config::Settings) -> Result<Self> {
         let (jobs, rx) = watch::channel((0, None));
-        let (tx, ready) = watch::channel((0, Arc::new(View::Idle), Arc::default()));
+        let (tx, ready) = watch::channel(Answer {
+            id: 0,
+            view: Arc::new(View::Idle),
+            extra: Arc::default(),
+            program: None,
+        });
+        let impact = settings
+            .impact_words
+            .iter()
+            .map(|s| s.to_lowercase())
+            .collect();
         std::thread::Builder::new()
             .name("lyrics".into())
             .spawn(move || {
@@ -176,11 +219,20 @@ impl Viewer {
                     .enable_all()
                     .build()
                 {
-                    Ok(rt) => rt.block_on(worker(rx, tx, offline)),
+                    Ok(rt) => rt.block_on(worker(rx, tx, offline, impact)),
                     Err(error) => tracing::warn!(%error,"Lyrics worker unavailable"),
                 }
             })?;
         Ok(Self {
+            program: None,
+            stage: stage::Stage::default(),
+            intro: None,
+            timing_view: false,
+            options: moves::Options {
+                style: settings.lyric_style,
+                reduce_flashing: settings.reduce_flashing,
+                reduce_motion: settings.reduce_motion,
+            },
             jobs,
             ready,
             generation: 0,
@@ -192,6 +244,9 @@ impl Viewer {
     pub fn poll(&mut self, m: &Media) {
         if m.generation() != self.generation {
             self.generation = m.generation();
+            self.program = None;
+            self.intro = None;
+            self.stage = stage::Stage::default();
             self.view = Arc::new(if m.track().is_some() {
                 View::Loading
             } else {
@@ -201,10 +256,11 @@ impl Viewer {
                 .send_replace((self.generation, m.track().cloned()));
         }
         if self.ready.has_changed().unwrap_or(false) {
-            let (id, v, extra) = self.ready.borrow_and_update().clone();
-            if id == self.generation {
-                self.view = v;
-                self.wanted = extra;
+            let answer = self.ready.borrow_and_update();
+            if answer.id == self.generation {
+                self.view = answer.view.clone();
+                self.wanted = answer.extra.clone();
+                self.program = answer.program.clone();
             }
         } else if self.jobs.is_closed() && matches!(*self.view, View::Loading) {
             self.view = Arc::new(View::Missing);
@@ -220,21 +276,110 @@ impl Viewer {
             _ => "",
         }
     }
-    pub fn draw(&self, layer: &mut GridLayer, time: Option<f64>) {
-        let Some(t) = time else { return };
+    pub fn control(&mut self, key: winit::keyboard::KeyCode) -> Option<String> {
+        use winit::keyboard::KeyCode::*;
+        let option = &mut self.options;
+        Some(match key {
+            KeyC => {
+                option.style = option.style.next();
+                format!("Style  ·  {}", option.style.label())
+            }
+            KeyM => {
+                option.reduce_motion = !option.reduce_motion;
+                format!(
+                    "Reduce motion  ·  {}",
+                    if option.reduce_motion { "On" } else { "Off" }
+                )
+            }
+            KeyR => {
+                option.reduce_flashing = !option.reduce_flashing;
+                format!(
+                    "Reduce flashing  ·  {}",
+                    if option.reduce_flashing { "On" } else { "Off" }
+                )
+            }
+            F2 => {
+                self.timing_view = !self.timing_view;
+                if self.timing_view {
+                    "Timing view".into()
+                } else {
+                    "Lyric Stage".into()
+                }
+            }
+            _ => return None,
+        })
+    }
+    pub fn shake(&self, t: Option<f64>) -> i32 {
+        if self.timing_view || !matches!(*self.view, View::Ready(_)) {
+            return 0;
+        }
+        let (Some(t), Some(program)) = (t, &self.program) else {
+            return 0;
+        };
+        let score = program.score(self.options.style);
+        score
+            .visible(t)
+            .rev()
+            .find_map(|i| {
+                let phrase = &score.phrases[i];
+                let beat = &phrase.beats[phrase.hero?];
+                (beat.enter == moves::Enter::Slam && t >= beat.start)
+                    .then(|| self.options.shake(t - beat.start))
+            })
+            .unwrap_or(0)
+    }
+    pub fn intensity(&self, t: Option<f64>) -> f32 {
+        if matches!(*self.view, View::Instrumental) {
+            return 0.5;
+        }
+        match (t, &self.program) {
+            (Some(t), Some(p)) if matches!(*self.view, View::Ready(_)) => {
+                p.intensity(t, self.options.style)
+            }
+            _ => 0.,
+        }
+    }
+    pub fn draw(
+        &mut self,
+        layer: &mut GridLayer,
+        time: Option<f64>,
+        clock: f64,
+        zones: &[crate::scenes::Rect],
+    ) {
+        let Some(mut t) = time else { return };
         if layer.rows < 10 || layer.cols < 10 {
             return;
         }
-        let y = layer.rows / 2;
-        match &*self.view {
-            View::Ready(lyrics) => {
-                if let Some(line) = lyrics.at(t) {
-                    draw_line(layer, line, t, &self.loaded);
-                }
+        if let View::Ready(l) = &*self.view
+            && self.timing_view
+        {
+            if let Some(line) = l.at(t) {
+                draw_line(layer, line, t, &self.loaded);
             }
-            View::Missing => centered(layer, y, "  No lyrics found for this one.  ", DIM),
-            View::Instrumental => centered(layer, y, "  Instrumental  ", DIM),
-            _ => {}
+            return;
+        }
+        if matches!(*self.view, View::Missing | View::Instrumental) {
+            t = clock - *self.intro.get_or_insert(clock);
+            if t > 4. || self.program.is_none() {
+                if matches!(*self.view, View::Missing) {
+                    centered(
+                        layer,
+                        layer.rows / 2,
+                        "  No lyrics found for this one.  ",
+                        DIM,
+                    );
+                }
+                return;
+            }
+        }
+        if let Some(program) = &self.program {
+            let score = program.score(self.options.style);
+            let options = moves::Options {
+                style: score.style,
+                ..self.options
+            };
+            self.stage
+                .draw(layer, score, t, zones, options, &self.loaded);
         }
     }
 }
@@ -337,8 +482,11 @@ mod tests {
     fn overflow_glyphs_and_small_layout() {
         let lyrics = lrc::parse("[00:00]Écho 雪の夜 안녕", 30., Source::Embedded).unwrap();
         let view = View::Ready(lyrics);
-        let extra = symbols(&view);
+        let extra = symbols(&view, &track());
         assert!(extra.contains(&'雪') && extra.contains(&'É'));
+        let mut instrumental = track();
+        instrumental.title = "雪の夜".into();
+        assert!(symbols(&View::Instrumental, &instrumental).contains(&'雪'));
         let atlas = crate::render::atlas::Atlas::with_symbols(14, extra.clone()).unwrap();
         let View::Ready(l) = view else { unreachable!() };
         for width in 10..65 {

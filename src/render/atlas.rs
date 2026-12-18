@@ -2,7 +2,12 @@ use anyhow::{Result, ensure};
 use fontdue::Font;
 use std::sync::Arc;
 
-pub const OVERFLOW: u16 = 288;
+const LARGE: u16 = 288;
+pub const OVERFLOW: u16 = LARGE + 384;
+pub fn large_glyph(c: char) -> u16 {
+    let i = glyph(c) - 1;
+    LARGE + (i / 16) * 64 + (i % 16) * 2
+}
 pub const EXTRA_LIMIT: usize = 512;
 
 const FONT: &[u8] = include_bytes!("../../assets/fonts/JetBrainsMono-Regular.ttf");
@@ -88,6 +93,27 @@ impl Atlas {
                     let left = m.xmin + x as i32;
                     if (0..w as i32).contains(&left) {
                         pixels[offset + top as usize * stride + left as usize] =
+                            bitmap[y * m.width + x];
+                    }
+                }
+            }
+        }
+        // Large lyric text is rasterized at twice the resolution. Each 2x2
+        // group references the same tile and chooses a quadrant in the shader.
+        let double_baseline = (2 * h as i32 + font.metrics('H', 2. * px).height as i32) / 2;
+        for c in ' '..='~' {
+            let id = large_glyph(c) as usize;
+            let offset = id / COLUMNS * h * stride + id % COLUMNS * w;
+            let (m, bitmap) = font.rasterize(c, 2. * px);
+            for y in 0..m.height {
+                let row = double_baseline - m.ymin - m.height as i32 + y as i32;
+                if !(0..2 * h as i32).contains(&row) {
+                    continue;
+                }
+                for x in 0..m.width {
+                    let col = m.xmin + x as i32;
+                    if (0..2 * w as i32).contains(&col) {
+                        pixels[offset + row as usize * stride + col as usize] =
                             bitmap[y * m.width + x];
                     }
                 }

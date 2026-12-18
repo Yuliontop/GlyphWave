@@ -156,7 +156,7 @@ impl Dock {
     fn visible(&self, t: f64) -> bool {
         !self.auto_hide || self.drag.is_some() || t - self.active < 4.
     }
-    fn notify(&mut self, t: f64, message: impl Into<String>) {
+    pub fn notify(&mut self, t: f64, message: impl Into<String>) {
         self.toast = Some((message.into(), t + 1.65));
     }
     pub fn poll(&mut self, m: &mut Media, t: f64) {
@@ -195,9 +195,10 @@ impl Dock {
             self.drag = layout.seek(m, p.0);
             return true;
         }
-        layout
-            .hit(p)
-            .is_some_and(|target| target.enabled(m.controls()))
+        self.style_hit(ui, p, t)
+            || layout
+                .hit(p)
+                .is_some_and(|target| target.enabled(m.controls()))
     }
     fn send(&mut self, m: &Media, cmd: Command, t: f64) {
         let Some(sent) = m.send(cmd) else {
@@ -285,7 +286,25 @@ impl Dock {
             ui.text(x, layout.bar.y, text, LILAC, PANEL);
         }
     }
-    pub fn draw(&self, ui: &mut GridLayer, m: &Media, cursor: Option<Point>, t: f64) {
+    fn style_rect(ui: &GridLayer) -> Rect {
+        Rect {
+            x: ui.cols.saturating_sub(19),
+            y: 1,
+            width: 16,
+            height: if ui.cols >= 42 && ui.rows >= 10 { 3 } else { 0 },
+        }
+    }
+    pub fn style_hit(&self, ui: &GridLayer, point: Point, t: f64) -> bool {
+        self.visible(t) && self.drag.is_none() && Self::style_rect(ui).contains(point)
+    }
+    pub fn draw(
+        &self,
+        ui: &mut GridLayer,
+        m: &Media,
+        cursor: Option<Point>,
+        t: f64,
+        style: crate::config::Style,
+    ) {
         if ui.rows < 3 || ui.cols < 12 {
             return;
         }
@@ -324,6 +343,21 @@ impl Dock {
                 (DIM, CLEAR)
             };
             ui.text(l.back.x, l.back.y + 1, super::back(ui.cols).1, ink, bg);
+        }
+        let r = Self::style_rect(ui);
+        if r.height > 0 {
+            let (ink, bg) = if cursor.is_some_and(|p| self.style_hit(ui, p, t)) {
+                (PANEL, MINT)
+            } else {
+                (DIM, CLEAR)
+            };
+            ui.text(
+                r.x,
+                r.y + 1,
+                &format!("[ C ]  {:9}", style.label()),
+                ink,
+                bg,
+            );
         }
         ui.cells[l.bar.y * ui.cols..].fill(Cell::new(' ', WHITE, PANEL));
         for (target, r) in l.buttons {

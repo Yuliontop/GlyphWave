@@ -3,17 +3,7 @@ const SONGS: [(&str, f64, &str); 2] = [
     (
         "Night Signal",
         180.,
-        concat!(
-            "[00:00.60]<00:00.60>Follow <00:01.35>the <00:01.85>light <00:02.90>across <00:03.90>the <00:04.30>water\n",
-            "[00:05.60]Every window holds a little star\n",
-            "[00:11.00]Let the signal carry us home\n",
-            "[00:17.00]\n",
-            "[00:30.00]A slow pulse under the city\n",
-            "[01:00.00]Watch the colors change\n",
-            "[01:30.00]We drift beyond the harbor\n",
-            "[02:00.00]Follow the light across the water\n",
-            "[02:54.00]Let the signal carry us home"
-        ),
+        include_str!("../../assets/night-signal.lrc"),
     ),
     (
         "Blue Hour",
