@@ -125,7 +125,7 @@ impl Gpu {
         self.config.height = size.height;
         self.surface.configure(&self.device, &self.config);
     }
-    pub fn draw(&mut self, halo: u8) -> Result<bool> {
+    pub fn draw(&mut self, settings: &crate::config::Settings) -> Result<bool> {
         use wgpu::CurrentSurfaceTexture::*;
         let (frame, needs_resize) = match self.surface.get_current_texture() {
             Success(frame) => (frame, false),
@@ -161,8 +161,12 @@ impl Gpu {
                 })],
                 ..Default::default()
             });
-            self.pipeline
-                .draw(&self.queue, &mut pass, self.grid.composite(halo));
+            self.pipeline.draw(
+                &self.queue,
+                &mut pass,
+                self.grid.composite(settings.halo),
+                settings,
+            );
         }
         self.queue.submit([encoder.finish()]);
         self.window.pre_present_notify();

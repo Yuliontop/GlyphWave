@@ -22,6 +22,7 @@ struct Query {
 #[derive(Serialize, Deserialize, Debug)]
 enum Payload {
     Synced(String),
+    Translated(String, String),
     Plain(String, f64),
     Instrumental,
 }
@@ -49,6 +50,12 @@ impl View {
         let lyrics = match value {
             Some(Payload::Instrumental) => return Self::Instrumental,
             Some(Payload::Synced(text)) => lrc::parse(text, duration, Source::Lrclib),
+            Some(Payload::Translated(text, translation)) => {
+                lrc::parse(text, duration, Source::Netease).map(|mut l| {
+                    l.add_translations(translation, duration);
+                    l
+                })
+            }
             Some(Payload::Plain(text, length)) => lrc::plain(text, *length),
             None => None,
         };
@@ -134,11 +141,47 @@ async fn lookup(
     view
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Sources {
+    lrclib: bool,
+    netease: bool,
+    netease_first: bool,
+}
+impl From<&crate::config::Settings> for Sources {
+    fn from(s: &crate::config::Settings) -> Self {
+        Self {
+            lrclib: s.lrclib_enabled,
+            netease: s.netease_enabled,
+            netease_first: s.netease_first,
+        }
+    }
+}
+#[cfg(test)]
 async fn load(
     track: &TrackInfo,
     cache: Option<&cache::Cache>,
     api: Option<&mut impl LyricsProvider>,
     backup: Option<&mut impl LyricsProvider>,
+) -> View {
+    resolve(
+        track,
+        cache,
+        api,
+        backup,
+        Sources {
+            lrclib: true,
+            netease: true,
+            netease_first: false,
+        },
+    )
+    .await
+}
+async fn resolve(
+    track: &TrackInfo,
+    cache: Option<&cache::Cache>,
+    api: Option<&mut impl LyricsProvider>,
+    backup: Option<&mut impl LyricsProvider>,
+    sources: Sources,
 ) -> View {
     if let Some(text) = track.embedded_lrc {
         return lrc::parse(text, track.duration, Source::Embedded)
@@ -148,18 +191,27 @@ async fn load(
         return View::Missing;
     };
     let key = lrclib::key(&q);
-    let primary = lookup(&q, key.clone(), cache, api, false).await;
-    if matches!(&primary,View::Ready(l) if l.synced) || matches!(primary, View::Instrumental) {
-        return primary;
+    let mut best = View::Missing;
+    let mut api = api;
+    let mut backup = backup;
+    for secondary in [sources.netease_first, !sources.netease_first] {
+        let view = if secondary && sources.netease {
+            lookup(&q, format!("netease|{key}"), cache, backup.take(), true).await
+        } else if !secondary && sources.lrclib {
+            lookup(&q, key.clone(), cache, api.take(), false).await
+        } else {
+            continue;
+        };
+        match view {
+            View::Ready(ref l) if l.synced => return view,
+            View::Instrumental if matches!(best, View::Missing) => return view,
+            View::Ready(_) if matches!(best, View::Missing) => best = view,
+            _ => {}
+        }
     }
-    let second = lookup(&q, format!("netease|{key}"), cache, backup, true).await;
-    match second {
-        View::Ready(l) if l.synced || matches!(primary, View::Missing) => View::Ready(l),
-        _ => primary,
-    }
+    best
 }
-
-type Job = (u64, Option<TrackInfo>, bool);
+type Job = (u64, Option<TrackInfo>, Sources);
 struct Answer {
     id: u64,
     view: Arc<View>,
@@ -175,6 +227,13 @@ fn symbols(view: &View, track: &TrackInfo) -> Arc<[char]> {
             .iter()
             .flat_map(|l| &l.words)
             .flat_map(|w| w.text.chars())
+            .chain(
+                lyrics
+                    .lines
+                    .iter()
+                    .filter_map(|l| l.translation.as_deref())
+                    .flat_map(str::chars),
+            )
             .map(display)
         {
             if !c.is_ascii() && glyph(c) == glyph('?') {
@@ -203,16 +262,10 @@ async fn worker(
     mut rx: watch::Receiver<Job>,
     tx: watch::Sender<Answer>,
     offline: bool,
-    netease_enabled: bool,
     impact: std::collections::HashSet<String>,
 ) {
     let cache = cache::Cache::system();
-    let mut enabled = netease_enabled;
-    let mut backup = if netease_enabled && !offline {
-        netease::Netease::new().ok()
-    } else {
-        None
-    };
+    let mut backup = None;
     let mut api = if offline {
         None
     } else {
@@ -220,14 +273,8 @@ async fn worker(
     };
     while rx.changed().await.is_ok() {
         let (generation, track, requested) = rx.borrow_and_update().clone();
-        if enabled != requested {
-            enabled = requested;
-            if let Err(error) = crate::config::Settings::save_provider(enabled) {
-                tracing::warn!(%error,"Provider preference only changed for this session");
-            }
-            if enabled && !offline && backup.is_none() {
-                backup = netease::Netease::new().ok();
-            }
+        if requested.netease && !offline && backup.is_none() {
+            backup = netease::Netease::new().ok()
         }
         let Some(track) = track else {
             continue;
@@ -240,7 +287,7 @@ async fn worker(
             }
             view=async {
                 if !offline {tokio::time::sleep(Duration::from_millis(250)).await;}
-                load(&track,cache.as_ref(),api.as_mut(),backup.as_mut().filter(|_|enabled)).await
+                resolve(&track,cache.as_ref(),api.as_mut(),backup.as_mut(),requested).await
             }=>{
                 if let View::Ready(l)=&view{
                     tracing::info!(source=?l.source,language=?l.language,synced=l.synced,lines=l.lines.len(),word_timing=l.lines.iter().flat_map(|line|&line.words).any(|word|word.timed),"Lyrics ready");
@@ -259,8 +306,8 @@ async fn worker(
 }
 
 pub struct Viewer {
-    pub netease_enabled: bool,
-    pub offline: bool,
+    sources: Sources,
+    presentation: (i8, bool, bool),
     request: u64,
     carousel: carousel::Carousel,
     program: Option<Arc<choreo::Program>>,
@@ -277,14 +324,14 @@ pub struct Viewer {
 }
 impl Viewer {
     pub fn new(offline: bool, settings: &crate::config::Settings) -> Result<Self> {
-        let (jobs, rx) = watch::channel((0, None, settings.netease_enabled));
+        let sources = Sources::from(settings);
+        let (jobs, rx) = watch::channel((0, None, sources));
         let (tx, ready) = watch::channel(Answer {
             id: 0,
             view: Arc::new(View::Idle),
             extra: Arc::default(),
             program: None,
         });
-        let netease_enabled = settings.netease_enabled;
         let impact = settings
             .impact_words
             .iter()
@@ -297,13 +344,17 @@ impl Viewer {
                     .enable_all()
                     .build()
                 {
-                    Ok(rt) => rt.block_on(worker(rx, tx, offline, netease_enabled, impact)),
+                    Ok(rt) => rt.block_on(worker(rx, tx, offline, impact)),
                     Err(error) => tracing::warn!(%error,"Lyrics worker unavailable"),
                 }
             })?;
         Ok(Self {
-            netease_enabled,
-            offline,
+            sources,
+            presentation: (
+                settings.text_size,
+                settings.high_contrast,
+                settings.translations,
+            ),
             request: 0,
             carousel: carousel::Carousel::default(),
             program: None,
@@ -323,11 +374,16 @@ impl Viewer {
             wanted: Arc::default(),
         })
     }
-    pub fn toggle_provider(&mut self) {
-        if !self.offline {
-            self.netease_enabled = !self.netease_enabled;
+    pub fn configure(&mut self, s: &crate::config::Settings) {
+        let sources = Sources::from(s);
+        if sources != self.sources {
+            self.sources = sources;
             self.generation = u64::MAX;
         }
+        self.presentation = (s.text_size, s.high_contrast, s.translations);
+        self.options.style = s.lyric_style;
+        self.options.reduce_motion = s.reduce_motion;
+        self.options.reduce_flashing = s.reduce_flashing;
     }
     pub fn poll(&mut self, m: &Media) {
         if m.generation() != self.generation {
@@ -343,7 +399,7 @@ impl Viewer {
             });
             self.request = self.request.wrapping_add(1);
             self.jobs
-                .send_replace((self.request, m.track().cloned(), self.netease_enabled));
+                .send_replace((self.request, m.track().cloned(), self.sources));
         }
         if self.ready.has_changed().unwrap_or(false) {
             let answer = self.ready.borrow_and_update();
@@ -439,6 +495,7 @@ impl Viewer {
                     .program
                     .as_ref()
                     .map_or(&[][..], |p| p.score(self.options.style).emphasis.as_slice());
+                self.carousel.configure(self.presentation);
                 self.carousel.draw(
                     layer,
                     l,
@@ -605,6 +662,48 @@ mod tests {
             }
             Ok(Some(Payload::Synced("[00:00]signal".into())))
         }
+    }
+    #[tokio::test]
+    async fn provider_priority_and_disabled_sources_apply_before_lookup() {
+        let mut a = Fake {
+            calls: 0,
+            offline: false,
+        };
+        let mut b = Fake {
+            calls: 0,
+            offline: false,
+        };
+        let mut sources = Sources {
+            lrclib: true,
+            netease: true,
+            netease_first: true,
+        };
+        let result = resolve(&track(), None, Some(&mut a), Some(&mut b), sources).await;
+        assert!(matches!(result,View::Ready(l) if l.source==Source::Netease));
+        assert_eq!((a.calls, b.calls), (0, 1));
+        sources.netease = false;
+        let result = resolve(&track(), None, Some(&mut a), Some(&mut b), sources).await;
+        assert!(matches!(result,View::Ready(l) if l.source==Source::Lrclib));
+        sources.lrclib = false;
+        assert!(matches!(
+            resolve(&track(), None, Some(&mut a), Some(&mut b), sources).await,
+            View::Missing
+        ));
+        assert_eq!((a.calls, b.calls), (1, 1));
+    }
+    #[test]
+    fn translations_match_nearby_lines_and_supply_atlas_symbols() {
+        let value = Payload::Translated(
+            "[00:01]Snow\n[00:04]Night".into(),
+            "[00:01.1]雪\n[00:05]夜".into(),
+        );
+        let view = View::from_payload(Some(&value), 10.);
+        let View::Ready(l) = &view else {
+            panic!("expected a translated sheet")
+        };
+        assert_eq!(l.lines[0].translation.as_deref(), Some("雪"));
+        assert_eq!(l.lines[1].translation, None);
+        assert!(symbols(&view, &track()).contains(&'雪'));
     }
     #[tokio::test]
     async fn offline_failures_do_not_poison_cache() {

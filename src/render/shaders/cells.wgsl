@@ -1,5 +1,6 @@
 // Physical pixel dimensions: viewport.xy, cell.zw
-@group(0) @binding(0) var<uniform> dims: vec4u;
+struct Display { dims:vec4u, options:vec4u }
+@group(0) @binding(0) var<uniform> display: Display;
 @group(0) @binding(1) var atlas: texture_2d<f32>;
 
 struct Out {
@@ -16,6 +17,7 @@ struct Out {
 @vertex
 fn vertex(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32,
           @location(0) packed: u32, @location(1) fg: vec4f, @location(2) bg: vec4f) -> Out {
+    let dims=display.dims;
     let cell = dims.zw;
     let cols = dims.x / cell.x;
     let origin = vec2u(i % cols, i / cols) * cell + (dims.xy % cell) / 2u;
@@ -113,6 +115,38 @@ fn fragment(in: Out) -> @location(0) vec4f {
         coverage = select(0., mix(coverage, below, fract(in.drift.x)), uv.y < edge);
     }
     }
-    let rgb = mix(paper, ink, coverage);
+    let flags = display.options.w;
+    var rgb = mix(paper, ink, coverage);
+    // Sample the neighbouring texels of this glyph for a local phosphor glow.
+    if (flags & 1u) != 0u && coverage < 1. && dot(ink,vec3f(0.333))>0.20 {
+        let p = vec2i(in.texel);
+        let size = vec2i(display.dims.zw);
+        let low = select((p / size) * size,vec2i(i32(in.carousel.y),i32(in.drift.x)),in.carousel.x>0.);
+        let high = select(low+size,vec2i(i32(in.carousel.y+in.effect.x),i32(in.drift.y)),in.carousel.x>0.)-vec2i(1);
+        let ax=vec2i(1,0);
+        let ay=vec2i(0,1);
+        let halo=textureLoad(atlas,clamp(p+ax,low,high),0).r+textureLoad(atlas,clamp(p-ax,low,high),0).r
+            +textureLoad(atlas,clamp(p+ay,low,high),0).r+textureLoad(atlas,clamp(p-ay,low,high),0).r;
+        rgb+=ink*(1.-coverage)*min(0.34,halo*0.135);
+    }
+    if (flags & 4u) != 0u {
+        let weights = vec3f(0.27,0.6,0.13);
+        let tint = vec3f(display.options.xyz)/255.;
+        let luma = dot(rgb,weights);
+        let peak = max(max(rgb.r,rgb.g),rgb.b);
+        if (flags & 8u) != 0u {
+            // Preserve neutral text and lift dark accents enough to read over navy.
+            let lift = max(0.,0.58-dot(tint,weights));
+            let color = mix(tint,vec3f(1.),lift/(1.-dot(tint,weights)+0.001));
+            let amount = smoothstep(0.17,0.36,peak-min(min(rgb.r,rgb.g),rgb.b));
+            rgb = mix(rgb,color*peak,amount);
+        } else {
+            let level = max(luma,peak*0.82);
+            let color = mix(tint,vec3f(1.),smoothstep(0.68,1.,luma));
+            rgb = mix(rgb,color*level,smoothstep(0.05,0.21,level));
+        }
+    }
+    if (flags & 2u) != 0u && u32(in.pos.y)%3u==0u { rgb*=0.82; }
+
     return vec4f(select(pow((rgb + 0.055) / 1.055, vec3f(2.4)), rgb / 12.92, rgb <= vec3f(0.04045)), 1.);
 }

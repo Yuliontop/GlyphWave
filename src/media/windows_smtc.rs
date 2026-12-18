@@ -18,7 +18,11 @@ impl Drop for Apartment {
     }
 }
 
-pub async fn run(tx: watch::Sender<Feed>, rx: mpsc::Receiver<Request>) -> Result<()> {
+pub async fn run(
+    tx: watch::Sender<Feed>,
+    rx: mpsc::Receiver<Request>,
+    source: String,
+) -> Result<()> {
     // This thread is owned by the media worker and has no prior COM apartment.
     unsafe { RoInitialize(RO_INIT_MULTITHREADED)? };
     let _apartment = Apartment;
@@ -28,7 +32,8 @@ pub async fn run(tx: watch::Sender<Feed>, rx: mpsc::Receiver<Request>) -> Result
             source: std::env::args_os()
                 .skip_while(|arg| arg != "--source")
                 .nth(1)
-                .map(|s| s.to_string_lossy().into_owned()),
+                .map(|s| s.to_string_lossy().into_owned())
+                .or_else(|| (!source.is_empty()).then_some(source)),
             manager,
             subscriptions: None,
             active: None,
@@ -195,6 +200,26 @@ impl Windows {
 }
 
 impl NowPlaying for Windows {
+    fn pin(&mut self, id: String) {
+        self.source = (!id.is_empty()).then_some(id);
+        self.active = None;
+        self.timeline = None;
+    }
+    fn sources(&self) -> Vec<(String, String)> {
+        let Ok(sessions) = self.manager.GetSessions() else {
+            return vec![];
+        };
+        let mut result = Vec::new();
+        for i in 0..sessions.Size().unwrap_or(0) {
+            if let Ok(id) = sessions.GetAt(i).and_then(|s| s.SourceAppUserModelId()) {
+                let id = id.to_string_lossy();
+                result.push((id.clone(), source_name(&id)));
+            }
+        }
+        result.sort();
+        result.dedup();
+        result
+    }
     fn subscribe(&mut self, wake: Arc<Notify>) -> Result<()> {
         let changed = wake.clone();
         let sessions = self

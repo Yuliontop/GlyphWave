@@ -59,6 +59,7 @@ struct Request(u64, Operation);
 enum Operation {
     Control(Command, Instant),
     Offset(i32),
+    Pin(String),
 }
 #[derive(Clone, Default)]
 struct Feed {
@@ -68,9 +69,14 @@ struct Feed {
     report: Option<Report>,
     offset: i32,
     unavailable: bool,
+    sources: Vec<(String, String)>,
 }
 
 trait NowPlaying {
+    fn sources(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+    fn pin(&mut self, _source: String) {}
     fn subscribe(&mut self, _wake: Arc<Notify>) -> Result<()> {
         Ok(())
     }
@@ -158,6 +164,7 @@ async fn watch_player(
                         rejected,
                         offset,
                         unavailable: false,
+                        sources: player.sources(),
                     })
                     .is_err()
                 {
@@ -194,8 +201,9 @@ async fn watch_player(
             request=commands.recv()=>{
                 let Some(Request(id,op))=request else {break};
                 if let Operation::Control(_,sent)=&op {handled=Some(*sent);}
-                if id!=generation || failures>0 {rejected+=1;continue;}
+                if !matches!(op,Operation::Pin(_)) && (id!=generation || failures>0) {rejected+=1;continue;}
                 match op {
+                    Operation::Pin(source)=>player.pin(source),
                     Operation::Control(cmd,_)=>{
                         if !controls.allows(cmd) {rejected+=1;continue;}
                         match tokio::time::timeout(Duration::from_secs(2),player.command(cmd)).await {
@@ -223,7 +231,21 @@ pub struct Media {
     global_ms: i32,
 }
 impl Media {
-    pub fn start(mock: bool, trace: bool, global_ms: i32) -> Result<Self> {
+    pub fn sources(&self) -> &[(String, String)] {
+        &self.current.sources
+    }
+    pub fn configure(&mut self, s: &crate::config::Settings, source_changed: bool) {
+        self.global_ms = s.lyric_offset_ms;
+        if source_changed
+            && let Err(e) = self.commands.try_send(Request(
+                self.current.generation,
+                Operation::Pin(s.source.clone()),
+            ))
+        {
+            tracing::warn!(%e,"Cannot select playback source");
+        }
+    }
+    pub fn start(mock: bool, trace: bool, global_ms: i32, source: String) -> Result<Self> {
         let (tx, feed) = watch::channel(Feed::default());
         let (commands, rx) = mpsc::channel(16);
         std::thread::Builder::new()
@@ -237,7 +259,7 @@ impl Media {
                         return rt.block_on(watch_player(mock::Mock::new(), tx.clone(), rx));
                     }
                     #[cfg(windows)]
-                    return rt.block_on(windows_smtc::run(tx.clone(), rx));
+                    return rt.block_on(windows_smtc::run(tx.clone(), rx, source));
                     #[cfg(not(windows))]
                     anyhow::bail!("Native media backend unavailable on this platform")
                 };

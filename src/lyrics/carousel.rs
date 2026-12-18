@@ -56,6 +56,7 @@ struct Block {
 }
 #[derive(Default)]
 pub struct Carousel {
+    presentation: (i8, bool, bool),
     dims: (usize, usize),
     blocks: Vec<Block>,
     scale: usize,
@@ -103,6 +104,12 @@ fn wrap(line: &Line, width: usize, scale: usize, top: usize) -> Block {
 }
 
 impl Carousel {
+    pub fn configure(&mut self, presentation: (i8, bool, bool)) {
+        if self.presentation != presentation {
+            self.dims = (0, 0);
+            self.presentation = presentation
+        }
+    }
     fn layout(&mut self, l: &Lyrics, cols: usize, rows: usize) {
         if self.dims == (cols, rows) {
             return;
@@ -116,6 +123,15 @@ impl Carousel {
         } else {
             1
         };
+        if self.presentation.0 > 0 {
+            self.scale = (self.presentation.0 as usize).min(if cols < 45 || rows < 17 {
+                1
+            } else if cols < 80 || rows < 25 {
+                2
+            } else {
+                3
+            });
+        }
         let margin = if cols < 52 {
             2
         } else if cols < 90 {
@@ -135,7 +151,10 @@ impl Carousel {
         let mut top = 0;
         for line in &l.lines {
             let block = wrap(line, width, self.scale, top);
-            top = block.rows.last().map_or(top, |r| r.y) + self.scale + gap;
+            let extra = self.presentation.2 && line.translation.is_some();
+            top = block.rows.last().map_or(top, |r| r.y)
+                + self.scale
+                + if extra { gap.max(3) } else { gap };
             self.blocks.push(block);
         }
         self.changed = None;
@@ -238,6 +257,11 @@ impl Carousel {
                 let edge =
                     ease(((center - 3.).min(rows as f32 - 3. - center)) / (visible * 0.17).max(1.));
                 let dim = blend([144, 162, 191, 255], [55, 67, 96, 255], distance);
+                let dim = if self.presentation.1 {
+                    blend(dim, WHITE, 0.29)
+                } else {
+                    dim
+                };
                 let w = &line.words[r.word];
                 let progress = if l.synced {
                     light_progress(w, r.word + 1 == line.words.len(), t)
@@ -251,7 +275,14 @@ impl Carousel {
                     WHITE
                 };
                 let shade = |color| blend(PAPER, blend(dim, color, focus), edge);
-                let (waiting, lit) = (shade(WAITING), shade(lit));
+                let (waiting, lit) = (
+                    shade(if self.presentation.1 {
+                        [190, 205, 227, 255]
+                    } else {
+                        WAITING
+                    }),
+                    shade(lit),
+                );
                 let effect = if l.synced {
                     Accent::at(
                         options,
@@ -298,6 +329,32 @@ impl Carousel {
                         pen.put(x, '.', blend(PAPER, ink, 0.45), false, 255);
                     }
                     x += self.scale;
+                }
+            }
+            if self.presentation.2
+                && focus > 0.
+                && let Some(text) = &line.translation
+                && let Some(last) = b.rows.last()
+            {
+                let y = (last.y + self.scale + 1) as f32 + anchor - origin;
+                let mut pen = Pen {
+                    layer,
+                    extra,
+                    y,
+                    scale: 1,
+                };
+                for (j, c) in text
+                    .chars()
+                    .take(cols.saturating_sub(self.left + 2))
+                    .enumerate()
+                {
+                    pen.put(
+                        self.left + j,
+                        super::display(c),
+                        blend(PAPER, [172, 197, 229, 255], focus),
+                        false,
+                        255,
+                    );
                 }
             }
         }

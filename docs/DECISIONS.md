@@ -89,3 +89,11 @@
 - Use the existing glyph atlas and grid. The fire steps a heat field at fixed intervals. Other scenes use time-dependent functions, bounded events and stable procedural samples. Render all scenery locally with no new assets or network calls.
 
 [Controls and measurements](CHECKPOINT-7.md)
+
+## Phase 8 · Settings and live preferences
+
+- Keep the grouped list, contextual help and live preview in the existing cell renderer. The preview owns its own animation state. Narrow windows keep the list and show a smaller preview in Background. Press I to read explanations in compact layouts.
+- Share settings between the stage shortcuts and the settings panel. Serialize updates through one writer, replace the file after the write completes and drain queued edits when closing. Retain missing-key defaults, unrecognized settings and standalone comments. Back up invalid files on the first edit.
+- Adjust display effects in the glyph shader. Font rasterization stays on the atlas worker. The lyric size control changes carousel wrapping separately from the UI font. The accessibility controls keep the existing text and scene behavior and can increase contrast.
+- Pin a Windows playback source by its app identifier. Use the session worker to enumerate and select apps. Apply provider preferences before cache and network lookup. Preserve source timestamps when matching nearby translated lines.
+- Save the album art preference for Phase 9. Keep image import and management explicitly unavailable until the converter is built. [Settings controls and verification](CHECKPOINT-8.md).

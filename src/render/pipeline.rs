@@ -51,7 +51,7 @@ impl Pipeline {
         });
         let dims = device.create_buffer(&BufferDescriptor {
             label: Some("Grid dimensions"),
-            size: 16,
+            size: 32,
             usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -122,10 +122,26 @@ impl Pipeline {
         queue.write_buffer(&self.dims, 0, bytemuck::cast_slice(&[w, h, cw, ch]));
         (cols as usize, rows as usize)
     }
-    pub fn draw(&self, queue: &Queue, pass: &mut RenderPass, cells: &[Cell]) {
+    pub fn draw(
+        &self,
+        queue: &Queue,
+        pass: &mut RenderPass,
+        cells: &[Cell],
+        settings: &crate::config::Settings,
+    ) {
         if cells.is_empty() {
             return;
         }
+        let [r, g, b] = settings.theme.tint(settings.accent);
+        let flags = u32::from(settings.glow)
+            | (u32::from(settings.scanlines) << 1)
+            | (u32::from(settings.theme != crate::config::Theme::FullColor) << 2)
+            | (u32::from(settings.theme == crate::config::Theme::Custom) << 3);
+        queue.write_buffer(
+            &self.dims,
+            16,
+            bytemuck::cast_slice(&[r as u32, g as u32, b as u32, flags]),
+        );
         queue.write_buffer(&self.instances, 0, bytemuck::cast_slice(cells));
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.bindings, &[]);

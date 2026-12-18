@@ -30,7 +30,7 @@ Size and stutter effects follow each word’s cue. Manual lyrics stay plain. **M
 
 ## Sources
 
-LRCLIB is the first source. Enable or disable the experimental NetEase fallback in Settings by clicking the NetEase row or pressing **N**. The preference is stored as `netease_enabled` in `%APPDATA%\Glyphwave\config\glyphwave.toml` and is off by default on new installations. The fallback sends the song title and artist to NetEase if the primary lookup has no timed result. Its unofficial endpoints may stop working. Turning it off stops new NetEase requests. Previously cached results remain readable. Run with `--offline` for cache-only playback.
+LRCLIB is the first source by default. Change the provider order in [Settings](CHECKPOINT-8.md). Enable or disable the experimental NetEase fallback in Settings by clicking the NetEase row or pressing **N**. The preference is stored as `netease_enabled` in `%APPDATA%\Glyphwave\config\glyphwave.toml` and is off by default on new installations. The fallback sends the song title and artist to NetEase if the primary lookup has no timed result. Its unofficial endpoints may stop working. Turning it off skips the provider and its cached results. Re-enable it to read those results again. Run with `--offline` for cache-only playback.
 
 ## Checks
 

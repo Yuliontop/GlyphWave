@@ -18,6 +18,7 @@ pub struct Line {
     pub start: f64,
     pub end: f64,
     pub words: Vec<Word>,
+    pub translation: Option<String>,
 }
 #[derive(Debug)]
 pub struct Word {
@@ -28,6 +29,35 @@ pub struct Word {
 }
 
 impl Lyrics {
+    pub fn add_translations(&mut self, text: &str, duration: f64) {
+        let Some(sheet) = parse(text, duration, Source::Netease) else {
+            return;
+        };
+        for translated in sheet.lines {
+            let i = self.lines.partition_point(|l| l.start < translated.start);
+            let best = [i.checked_sub(1), Some(i)]
+                .into_iter()
+                .flatten()
+                .filter(|&j| j < self.lines.len())
+                .min_by(|&a, &b| {
+                    (self.lines[a].start - translated.start)
+                        .abs()
+                        .total_cmp(&(self.lines[b].start - translated.start).abs())
+                });
+            if let Some(j) = best
+                && (self.lines[j].start - translated.start).abs() <= 0.30
+            {
+                self.lines[j].translation = Some(
+                    translated
+                        .words
+                        .into_iter()
+                        .map(|w| w.text)
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                );
+            }
+        }
+    }
     pub fn at(&self, t: f64) -> Option<&Line> {
         let i = self.lines.partition_point(|l| l.start <= t);
         self.lines.get(i.checked_sub(1)?).filter(|l| t < l.end)
@@ -180,7 +210,12 @@ pub fn parse(input: &str, duration: f64, source: Source) -> Option<Lyrics> {
         }
         let words = words(text, start, end, offset + delta);
         if !words.is_empty() {
-            lines.push(Line { start, end, words });
+            lines.push(Line {
+                start,
+                end,
+                words,
+                translation: None,
+            });
         }
     }
     (!lines.is_empty()).then_some(Lyrics {
@@ -207,7 +242,12 @@ pub fn plain(input: &str, duration: f64) -> Option<Lyrics> {
         let end = start + step;
         let words = words(text, start, end, 0.);
         if !words.is_empty() {
-            lines.push(Line { start, end, words });
+            lines.push(Line {
+                start,
+                end,
+                words,
+                translation: None,
+            });
         }
     }
     (!lines.is_empty()).then_some(Lyrics {

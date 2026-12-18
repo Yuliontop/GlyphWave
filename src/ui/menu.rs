@@ -17,7 +17,6 @@ pub enum Screen {
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum Action {
-    Provider,
     Listen,
     Settings,
     Quit,

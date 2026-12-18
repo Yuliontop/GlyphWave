@@ -39,6 +39,7 @@ struct Sheet {
 struct Response {
     code: i32,
     lrc: Option<Sheet>,
+    tlyric: Option<Sheet>,
 }
 
 fn candidates(q: &Query, songs: Vec<Song>) -> Vec<(u64, bool)> {
@@ -186,8 +187,17 @@ impl Netease {
             if let Some(text) = r.lrc.and_then(|s| s.lyric)
                 && let Some(p) = interpret(text, q, aligned)
             {
-                if matches!(p, Payload::Synced(_)) {
-                    return Ok(Some(p));
+                if let Payload::Synced(text) = p {
+                    return Ok(Some(
+                        match r
+                            .tlyric
+                            .and_then(|s| s.lyric)
+                            .filter(|s| !s.trim().is_empty())
+                        {
+                            Some(translation) => Payload::Translated(text, translation),
+                            None => Payload::Synced(text),
+                        },
+                    ));
                 }
                 fallback = Some(p);
             }
@@ -261,6 +271,9 @@ mod tests {
             album: String::new(),
         };
         let hit = Netease::new().unwrap().fetch(&q).await.unwrap();
-        assert!(matches!(hit, Some(Payload::Synced(_))));
+        assert!(matches!(
+            hit,
+            Some(Payload::Synced(_) | Payload::Translated(..))
+        ));
     }
 }

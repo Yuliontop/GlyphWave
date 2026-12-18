@@ -37,7 +37,6 @@ struct Navigation {
 impl Navigation {
     fn apply(&mut self, action: Action) -> bool {
         match action {
-            Action::Provider => {}
             Action::Listen => self.screen = Screen::Stage,
             Action::Settings => {
                 self.back = self.screen;
@@ -58,6 +57,7 @@ impl Navigation {
 
 struct Interface {
     menu: Menu,
+    panel: ui::settings::Panel,
     dock: ui::dock::Dock,
     lyrics: Option<crate::lyrics::Viewer>,
     stage: scenes::Backdrop,
@@ -73,6 +73,7 @@ impl Interface {
     fn new(media: Option<crate::media::Media>, settings: &Settings) -> Result<Self> {
         Ok(Self {
             menu: Menu::new()?,
+            panel: Default::default(),
             lyrics: media
                 .as_ref()
                 .map(|_| {
@@ -96,12 +97,6 @@ impl Interface {
     fn hit(&mut self, grid: &Grid, point: Point) -> Option<Action> {
         match self.nav.screen {
             Screen::Menu => self.menu.point(&grid.ui, point),
-            Screen::Settings
-                if self.lyrics.as_ref().is_some_and(|l| !l.offline)
-                    && ui::provider_rect(&grid.ui).contains(point) =>
-            {
-                Some(Action::Provider)
-            }
             Screen::Settings => ui::back(grid.ui.cols)
                 .0
                 .contains(point)
@@ -113,17 +108,12 @@ impl Interface {
         match (self.nav.screen, key) {
             (Screen::Menu, _) => self.menu.key(key),
             (Screen::Stage, KeyCode::KeyS) => Some(Action::Settings),
-            (Screen::Settings, KeyCode::KeyN) => Some(Action::Provider),
             (_, KeyCode::Escape) => Some(Action::Back),
             _ => None,
         }
     }
     fn activate(&mut self, events: &ActiveEventLoop, action: Action) {
-        if action == Action::Provider
-            && let Some(l) = &mut self.lyrics
-        {
-            l.toggle_provider();
-        }
+        self.panel.cancel();
         self.dock.cancel();
         self.dock.wake(self.last);
         if self.nav.apply(action) {
@@ -132,7 +122,7 @@ impl Interface {
         tracing::info!(?action,screen=?self.nav.screen,"Navigation");
         self.previous = None;
     }
-    fn draw(&mut self, grid: &mut Grid, t: f64) {
+    fn draw(&mut self, grid: &mut Grid, t: f64, settings: &Settings, status: &str) {
         grid.lyrics.cells.fill(Cell::default());
         grid.ui.cells.fill(Cell::default());
         let dt = (t - self.last) as f32;
@@ -200,14 +190,23 @@ impl Interface {
             grid.background
                 .cells
                 .fill(Cell::new(' ', [0; 4], [7, 12, 25, 255]));
-            ui::settings_panel(
-                &mut grid.ui,
-                self.cursor,
-                self.lyrics
-                    .as_ref()
-                    .filter(|v| !v.offline)
-                    .map(|v| v.netease_enabled),
-            );
+            let sources = self.media.as_ref().map_or(&[][..], |m| m.sources());
+            let mut ctx = SceneCtx {
+                t,
+                dt,
+                cols: grid.ui.cols as u16,
+                rows: grid.ui.rows as u16,
+                cursor: self.cursor,
+                cursor_velocity: velocity,
+                song_time: None,
+                intensity: 0.35,
+                reduce_motion: settings.reduce_motion,
+                reduce_flashing: settings.reduce_flashing,
+                style: settings.lyric_style,
+                rng: &mut self.rng,
+            };
+            self.panel
+                .draw(&mut grid.ui, settings, sources, &mut ctx, status);
         }
     }
 }
@@ -236,6 +235,9 @@ pub struct App {
     gpu: Option<Gpu>,
     pending: Option<std::sync::mpsc::Receiver<Result<Atlas>>>,
     settings: Settings,
+    applied: Settings,
+    store: crate::config::Store,
+    atlas_size: u32,
     start: Instant,
     pacer: Pacer,
     hz: Option<f64>,
@@ -252,15 +254,20 @@ impl App {
                 std::env::args_os().any(|arg| arg == "--mock"),
                 std::env::args_os().any(|arg| arg == "--trace-sync"),
                 settings.lyric_offset_ms,
+                settings.source.clone(),
             )?)
         };
         let mut ui = Interface::new(media, &settings)?;
         ui.dock.auto_hide = settings.auto_hide_dock;
+        ui.stage.configure(&settings);
         Ok(Self {
             ui,
             pattern,
             shift: false,
             pending: None,
+            atlas_size: settings.font_size,
+            applied: settings.clone(),
+            store: crate::config::Store::new()?,
             gpu: None,
             settings,
             start: Instant::now(),
@@ -283,6 +290,7 @@ impl App {
             self.settings.vsync,
         ))?;
         self.settings.vsync = gpu.vsync();
+        self.applied.vsync = self.settings.vsync;
         self.hz = refresh(&window);
         self.gpu = Some(gpu);
         self.start = Instant::now();
@@ -290,7 +298,35 @@ impl App {
         window.request_redraw();
         Ok(())
     }
+    fn apply(&mut self) {
+        if self.settings == self.applied {
+            return;
+        }
+        let s = &mut self.settings;
+        if let Some(gpu) = &mut self.gpu
+            && s.vsync != self.applied.vsync
+        {
+            gpu.set_vsync(s.vsync);
+            s.vsync = gpu.vsync();
+        }
+        if (s.vsync, s.fps) != (self.applied.vsync, self.applied.fps) {
+            self.pacer = Pacer::new()
+        }
+        self.ui.stage.configure(s);
+        self.ui.dock.auto_hide = s.auto_hide_dock;
+        if let Some(v) = &mut self.ui.lyrics {
+            v.configure(s)
+        }
+        if let Some(m) = &mut self.ui.media {
+            m.configure(s, s.source != self.applied.source)
+        }
+        self.applied = s.clone();
+        if !self.pattern {
+            self.store.save(s)
+        }
+    }
     fn render(&mut self) -> Result<()> {
+        self.apply();
         let Some(gpu) = &mut self.gpu else {
             return Ok(());
         };
@@ -310,6 +346,16 @@ impl App {
             }
             gpu.change_atlas(atlas);
             self.pending = None;
+        }
+        if self.pending.is_none() && self.atlas_size != self.settings.font_size {
+            self.atlas_size = self.settings.font_size;
+            let symbols = self
+                .ui
+                .lyrics
+                .as_ref()
+                .map(|l| l.wanted.clone())
+                .unwrap_or_default();
+            self.pending = Some(build_atlas(self.atlas_size, symbols));
         }
         if let Some(media) = &mut self.ui.media {
             self.ui.dock.poll(media, self.start.elapsed().as_secs_f64());
@@ -335,12 +381,13 @@ impl App {
         if self.pattern {
             pattern::draw(&mut gpu.grid, t, &self.settings, self.pacer.fps);
         } else {
-            self.ui.draw(&mut gpu.grid, t);
+            self.ui
+                .draw(&mut gpu.grid, t, &self.settings, self.store.status());
             if self.settings.show_fps {
                 pattern::stats(&mut gpu.grid.ui, self.pacer.fps);
             }
         }
-        if gpu.draw(self.settings.halo)? && self.pacer.presented() && self.settings.show_fps {
+        if gpu.draw(&self.settings)? && self.pacer.presented() && self.settings.show_fps {
             tracing::info!(fps=format_args!("{:.2}",self.pacer.fps),cap=self.settings.fps,vsync=self.settings.vsync,hz=?self.hz,focused=self.focused,cols=gpu.grid.ui.cols,rows=gpu.grid.ui.rows,scene=self.ui.stage.name(),"Frame sample");
         }
         Ok(())
@@ -372,7 +419,10 @@ impl ApplicationHandler for App {
     fn window_event(&mut self, events: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
         let Some(gpu) = &mut self.gpu else { return };
         match event {
-            WindowEvent::CloseRequested => events.exit(),
+            WindowEvent::CloseRequested => {
+                self.apply();
+                events.exit()
+            }
             WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. } => {
                 self.hz = refresh(&gpu.window)
             }
@@ -413,6 +463,7 @@ impl ApplicationHandler for App {
                         .motion(&gpu.grid.ui, m, at, self.start.elapsed().as_secs_f64())
                 } else {
                     self.ui.hit(&gpu.grid, at).is_some()
+                        || self.ui.nav.screen == Screen::Settings && self.ui.panel.hover(at)
                 };
                 gpu.window.set_cursor(if hover {
                     winit::window::CursorIcon::Pointer
@@ -421,13 +472,16 @@ impl ApplicationHandler for App {
                 });
             }
             WindowEvent::MouseWheel { delta, .. }
-                if self.ui.nav.screen == Screen::Stage && !self.pattern =>
+                if matches!(self.ui.nav.screen, Screen::Stage | Screen::Settings)
+                    && !self.pattern =>
             {
                 let dy = match delta {
                     winit::event::MouseScrollDelta::LineDelta(_, dy) => dy,
                     winit::event::MouseScrollDelta::PixelDelta(p) => p.y as f32,
                 };
-                if dy != 0.
+                if dy != 0. && self.ui.nav.screen == Screen::Settings {
+                    self.ui.panel.scroll(if dy > 0. { -1 } else { 1 });
+                } else if dy != 0.
                     && let Some(v) = &mut self.ui.lyrics
                 {
                     v.scroll(-dy.signum() as i32, self.start.elapsed().as_secs_f64());
@@ -448,7 +502,7 @@ impl ApplicationHandler for App {
                         && let Some(m) = &self.ui.media
                     {
                         if self.ui.dock.scene_hit(&gpu.grid.ui, at, t) {
-                            self.ui.stage.cycle(self.shift);
+                            self.settings.scene = self.settings.scene.next(self.shift);
                             self.ui.dock.wake(t);
                             None
                         } else if self.ui.dock.style_hit(&gpu.grid.ui, at, t) {
@@ -459,6 +513,9 @@ impl ApplicationHandler for App {
                                 .as_mut()
                                 .and_then(|v| v.control(KeyCode::KeyC))
                             {
+                                if let Some(v) = &self.ui.lyrics {
+                                    self.settings.lyric_style = v.options.style
+                                }
                                 self.ui.dock.notify(t, message);
                             }
                             None
@@ -471,18 +528,38 @@ impl ApplicationHandler for App {
                     if let Some(action) = action {
                         self.ui.activate(events, action);
                         gpu.window.set_cursor(winit::window::CursorIcon::Default);
+                    } else if self.ui.nav.screen == Screen::Settings {
+                        let sources = self.ui.media.as_ref().map_or(&[][..], |m| m.sources());
+                        self.ui.panel.click(at, &mut self.settings, sources);
                     } else if self.ui.nav.screen == Screen::Menu {
                         self.ui.field.click(at, self.start.elapsed().as_secs_f64());
                     }
+                    self.apply();
                 }
             }
-            WindowEvent::KeyboardInput { event, .. }
-                if event.state == ElementState::Pressed && !event.repeat =>
-            {
+            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 use KeyCode::*;
                 let PhysicalKey::Code(key) = event.physical_key else {
                     return;
                 };
+                if event.repeat
+                    && (self.ui.nav.screen != Screen::Settings
+                        || !matches!(key, ArrowUp | ArrowDown | Backspace))
+                {
+                    return;
+                }
+                if !self.pattern && self.ui.nav.screen == Screen::Settings {
+                    let sources = self.ui.media.as_ref().map_or(&[][..], |m| m.sources());
+                    if !self
+                        .ui
+                        .panel
+                        .key(key, self.shift, &mut self.settings, sources)
+                    {
+                        self.ui.activate(events, Action::Back)
+                    }
+                    self.apply();
+                    return;
+                }
                 if !self.pattern
                     && !self.shift
                     && let Some(action) = self.ui.key(key)
@@ -495,10 +572,10 @@ impl ApplicationHandler for App {
                 {
                     let t = self.start.elapsed().as_secs_f64();
                     self.ui.dock.key(m, key, self.shift, t);
-                    if key == KeyB && !event.repeat {
-                        self.ui.stage.cycle(self.shift);
+                    if key == KeyB {
+                        self.settings.scene = self.settings.scene.next(self.shift);
                         if gpu.grid.ui.cols < 60 {
-                            self.ui.dock.notify(t, self.ui.stage.name());
+                            self.ui.dock.notify(t, self.settings.scene.label());
                         }
                     }
                     if matches!(key, ArrowUp | ArrowDown)
@@ -512,6 +589,11 @@ impl ApplicationHandler for App {
                         .as_mut()
                         .and_then(|viewer| viewer.control(key))
                     {
+                        if let Some(v) = &self.ui.lyrics {
+                            self.settings.lyric_style = v.options.style;
+                            self.settings.reduce_flashing = v.options.reduce_flashing;
+                            self.settings.reduce_motion = v.options.reduce_motion;
+                        }
                         self.ui.dock.notify(t, message);
                     }
                     if matches!(key, KeyF | F11) {
@@ -531,26 +613,15 @@ impl ApplicationHandler for App {
                     Digit4 => self.settings.fps = 240,
                     Digit5 => self.settings.fps = 360,
                     Digit6 => self.settings.fps = 0,
-                    Equal | Minus if self.pending.is_none() => {
-                        let px = if key == Equal {
+                    Equal | Minus => {
+                        self.settings.font_size = if key == Equal {
                             self.settings.font_size + 1
                         } else {
                             self.settings.font_size - 1
                         }
                         .clamp(8, 64);
-                        let symbols = self
-                            .ui
-                            .lyrics
-                            .as_ref()
-                            .map(|l| l.wanted.clone())
-                            .unwrap_or_default();
-                        self.pending = Some(build_atlas(px, symbols));
-                        self.settings.font_size = px;
                     }
-                    KeyV => {
-                        gpu.set_vsync(!gpu.vsync());
-                        self.settings.vsync = gpu.vsync();
-                    }
+                    KeyV => self.settings.vsync = !self.settings.vsync,
                     F3 => self.settings.show_fps = !self.settings.show_fps,
                     _ => return,
                 }

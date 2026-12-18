@@ -15,7 +15,8 @@ pub const MINT: Color = [100, 248, 208, 255];
 pub const LILAC: Color = [186, 143, 255, 255];
 pub const AMBER: Color = [255, 187, 97, 255];
 
-#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Kind {
     #[default]
     Ridge,
@@ -92,16 +93,31 @@ pub struct Backdrop {
     field: Field,
     clock: f64,
     gain: f32,
+    motion: crate::config::Motion,
+    halo: Option<u8>,
     edges: Vec<usize>,
 }
 impl Backdrop {
+    pub fn configure(&mut self, s: &crate::config::Settings) {
+        if self.kind != s.scene {
+            *self = Self {
+                kind: s.scene,
+                field: Field::stage(),
+                ..Default::default()
+            };
+        }
+        self.motion = s.motion;
+        self.halo = Some(if s.high_contrast {
+            s.halo.max(92)
+        } else {
+            s.halo
+        });
+    }
     pub fn cycle(&mut self, back: bool) {
-        let kind = self.kind.next(back);
-        *self = Self {
-            kind,
-            field: Field::stage(),
-            ..Self::default()
-        };
+        self.configure(&crate::config::Settings {
+            scene: self.kind.next(back),
+            ..Default::default()
+        })
     }
     // Attenuate the scene around the actual text, leaving open sky and
     // the right edge clear. Feather past wrapped lines and the dock labels.
@@ -137,7 +153,9 @@ impl Backdrop {
                 }
             }
             let low = if carousel {
-                (50 + distance as u16 * 9).min(header)
+                let mask = self.halo.unwrap_or(60) as u16;
+                let floor = header.saturating_sub(mask * 2);
+                (floor + distance as u16 * 9).min(header)
             } else {
                 header
             };
@@ -187,7 +205,7 @@ impl Scene for Backdrop {
         f.power += (amount - f.power) * if self.clock == 0. { 1. } else { ease };
         f.energy += (c.intensity.clamp(0., 1.) - f.energy) * ease;
         let motion = if c.reduce_motion { 0.3 } else { 1. };
-        let step = dt * motion;
+        let step = dt * motion * self.motion.speed();
         let travel = step * speed * (1. + f.energy * f.power * 0.84);
         self.clock += travel as f64;
         f.t = self.clock as f32;
