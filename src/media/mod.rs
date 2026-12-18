@@ -40,8 +40,14 @@ impl Controls {
         }
     }
 }
+#[derive(Default)]
+struct Artwork {
+    requested: std::sync::atomic::AtomicBool,
+    bytes: std::sync::OnceLock<Arc<[u8]>>,
+}
 #[derive(Clone)]
 struct Report {
+    art: Arc<Artwork>,
     track: TrackInfo,
     state: PlaybackState,
     controls: Controls,
@@ -312,6 +318,12 @@ impl Media {
     }
     pub fn track(&self) -> Option<&TrackInfo> {
         self.current.report.as_ref().map(|r| &r.track)
+    }
+    pub fn cover(&self) -> Option<(u64, Arc<[u8]>)> {
+        let art = &self.current.report.as_ref()?.art;
+        art.requested
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        Some((self.generation(), art.bytes.get()?.clone()))
     }
     pub fn generation(&self) -> u64 {
         self.current.generation

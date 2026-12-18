@@ -99,9 +99,14 @@ pub struct Backdrop {
 }
 impl Backdrop {
     pub fn configure(&mut self, s: &crate::config::Settings) {
-        if self.kind != s.scene {
+        let kind = if s.album_art || !s.imported.is_empty() {
+            Kind::Ridge
+        } else {
+            s.scene
+        };
+        if self.kind != kind {
             *self = Self {
-                kind: s.scene,
+                kind,
                 field: Field::stage(),
                 ..Default::default()
             };

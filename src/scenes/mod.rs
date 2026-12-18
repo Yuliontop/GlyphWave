@@ -3,7 +3,7 @@ mod aurora;
 pub use ambient::{Backdrop, Kind};
 mod deep_drift;
 mod ember;
-mod imported;
+pub mod imported;
 mod lantern_pond;
 mod menu_field;
 mod night_rain;

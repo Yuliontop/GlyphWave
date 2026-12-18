@@ -9,8 +9,11 @@ bytemuck = { version = "1.25.2", features = ["derive"] }
 directories = "6.0.0"
 figlet-rs = "1.0.0"
 fontdue = "0.9.5"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 noise = "0.9.0"
 pollster = "1.0.3"
+rfd = "0.16"
+uuid = { version = "1", features = ["v4"] }
 rand_pcg = "0.10.3"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json", "query"] }
 serde = { version = "1.0.230", features = ["derive"] }

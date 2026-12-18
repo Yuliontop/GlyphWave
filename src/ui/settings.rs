@@ -1,3 +1,4 @@
+mod images;
 use super::widgets::{CLEAR, DIM, MINT, WHITE};
 use crate::{
     config::{Motion, Settings, Style, Theme},
@@ -30,6 +31,7 @@ enum Item {
     Album,
     Import,
     Manage,
+    AlbumStyle,
     Lyrics,
     Size,
     Halo,
@@ -72,6 +74,7 @@ const ITEMS: &[Item] = &[
     Album,
     Import,
     Manage,
+    AlbumStyle,
     Group(2),
     Lyrics,
     Size,
@@ -121,7 +124,8 @@ impl Item {
             Stats => "Show FPS",
             Scene => "Scene",
             Speed => "Motion amount",
-            Album => "Prefer album art (Phase 9)",
+            Album => "Album art",
+            AlbumStyle => "Album art style",
             Import => "Import image",
             Manage => "Manage images",
             Lyrics => "Style",
@@ -167,10 +171,14 @@ impl Item {
             }
             Speed => "Scale the background movement independently of your lyric style.",
             Album => {
-                "Save a preference for cover art when available. Album art rendering arrives in Phase 9."
+                "Show the current cover. Without artwork, Midnight Ridge plays until the next cover arrives."
             }
-            Import | Manage => {
-                "Image import and management arrive in Phase 9. The built-in scenes are ready to use."
+            Import => {
+                "Choose a PNG, JPEG, BMP, GIF or WebP. You can also drop a file into the window."
+            }
+            Manage => "Preview, edit or remove local copies. Your original files stay untouched.",
+            AlbumStyle => {
+                "Adjust how album covers look. Save to apply these settings to every track."
             }
             Lyrics => {
                 "Calm keeps the text simple. Cinematic accents held words. Wild adds glitches on written stutters. The background follows the style."
@@ -260,7 +268,9 @@ impl Item {
             Scene => s.scene.label().into(),
             Speed => s.motion.label().into(),
             Album => on(s.album_art).into(),
-            Import | Manage => "Phase 9".into(),
+            Import => "Choose file →".into(),
+            Manage => "Open →".into(),
+            AlbumStyle => "Edit →".into(),
             Lyrics => s.lyric_style.label().into(),
             Size => ["Auto", "Small", "Medium", "Large"][s.text_size as usize].into(),
             Halo => format!("{}%", s.halo),
@@ -355,6 +365,7 @@ pub struct Panel {
     invalid: bool,
     help: bool,
     dropdown: Option<SourcesMenu>,
+    pub images: images::Studio,
     preview: Backdrop,
     thumbnail: Option<GridLayer>,
 }
@@ -369,6 +380,7 @@ impl Default for Panel {
             invalid: false,
             help: false,
             dropdown: None,
+            images: images::Studio::new(),
             preview: Default::default(),
             thumbnail: None,
         }
@@ -405,7 +417,17 @@ impl Panel {
             self.top -= 1
         }
     }
+    pub fn import(&mut self, path: std::path::PathBuf) {
+        if !self.images.open() {
+            self.jump(1);
+            self.images.import(path);
+        }
+    }
     pub fn scroll(&mut self, dir: i32) {
+        if self.images.open() {
+            self.images.scroll(dir);
+            return;
+        }
         if dir == 0 {
             return;
         }
@@ -426,6 +448,13 @@ impl Panel {
     }
     fn change(&mut self, s: &mut Settings, dir: i32, src: &Sources) {
         let item = ITEMS[self.selected];
+        match item {
+            Scene => return self.images.cycle(s, dir < 0),
+            Import => return self.images.pick(),
+            Manage => return self.images.library(s),
+            AlbumStyle => return self.images.album(s),
+            _ => {}
+        }
         if dir == 0 {
             match item {
                 Fps | Accent => {
@@ -496,6 +525,10 @@ impl Panel {
         }
     }
     pub fn key(&mut self, key: KeyCode, shift: bool, s: &mut Settings, src: &Sources) -> bool {
+        if self.images.open() {
+            self.images.key(key, s);
+            return true;
+        }
         use KeyCode::*;
         if self.help {
             self.cancel();
@@ -549,9 +582,16 @@ impl Panel {
             .map(|p| p.1)
     }
     pub fn hover(&self, at: Point) -> bool {
+        if self.images.open() {
+            return self.images.hover(at);
+        }
         self.hit(at).is_some()
     }
     pub fn click(&mut self, at: Point, s: &mut Settings, src: &Sources) {
+        if self.images.open() {
+            self.images.click(at, s);
+            return;
+        }
         if self.help {
             self.cancel();
             return;
@@ -590,6 +630,10 @@ impl Panel {
         status: &str,
     ) {
         self.hits.clear();
+        if self.images.open() {
+            self.images.draw(ui, s, ctx);
+            return;
+        }
         let (w, h) = (ui.cols, ui.rows);
         let cursor = ctx.cursor;
         let item = ITEMS[self.selected];
@@ -727,7 +771,6 @@ impl Panel {
                 height: stride,
             };
             let hover = cursor.is_some_and(|p| r.contains(p));
-            let disabled = matches!(it, Import | Manage);
             let bg = if active {
                 ACTIVE
             } else if hover {
@@ -738,7 +781,7 @@ impl Panel {
             if active || hover {
                 fill(ui, r, bg)
             }
-            let fg = if disabled { DIM } else { WHITE };
+            let fg = WHITE;
             if active {
                 ui.text(x, line, "▌", MINT, bg)
             }
@@ -746,7 +789,11 @@ impl Panel {
             let v = if let Some(buf) = edit {
                 format!("{}{}▌", if it == Accent { "#" } else { "" }, buf)
             } else {
-                it.value(s, src)
+                match it {
+                    Scene => self.images.label(s).into(),
+                    Manage => format!("{} saved →", self.images.count()),
+                    _ => it.value(s, src),
+                }
             };
             let available = width.saturating_sub(10).min(18).min(width / 2);
             let v = short(&v, available);
@@ -765,7 +812,7 @@ impl Panel {
             ui.text(x + 2, line, &label, fg, bg);
             let value_color = if active && self.invalid {
                 GOLD
-            } else if v == "[ OFF ]" || disabled {
+            } else if v == "[ OFF ]" {
                 DIM
             } else if v == "[ ON ]" || active {
                 MINT
@@ -861,8 +908,10 @@ impl Panel {
             ctx.cursor = cursor
                 .filter(|&p| rect.contains(p))
                 .map(|(a, b)| (a - px as f32, b - py as f32));
-            self.preview.update(ctx);
-            self.preview.draw(tile);
+            if !self.images.active(tile, ctx, s) {
+                self.preview.update(ctx);
+                self.preview.draw(tile);
+            }
             for j in 0..ph {
                 let dest = (py + j) * w + px;
                 ui.cells[dest..dest + pw].copy_from_slice(&tile.cells[j * pw..(j + 1) * pw]);
@@ -876,7 +925,7 @@ impl Panel {
                     px,
                     y,
                     pw,
-                    &format!("←  {:14}  →", s.scene.label()),
+                    &format!("←  {:14}  →", short(self.images.label(s), 14)),
                     MINT,
                 );
                 self.hits.push((

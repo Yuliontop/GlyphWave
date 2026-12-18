@@ -97,3 +97,13 @@
 - Adjust display effects in the glyph shader. Font rasterization stays on the atlas worker. The lyric size control changes carousel wrapping separately from the UI font. The accessibility controls keep the existing text and scene behavior and can increase contrast.
 - Pin a Windows playback source by its app identifier. Use the session worker to enumerate and select apps. Apply provider preferences before cache and network lookup. Preserve source timestamps when matching nearby translated lines.
 - Save the album art preference for Phase 9. Keep image import and management explicitly unavailable until the converter is built. [Settings controls and verification](CHECKPOINT-8.md).
+
+## Phase 9 · Image backgrounds and album covers
+
+- Keep the editor and library in the same cell renderer as Settings. Use the native picker or a file drop. Read the parent handle on the window thread before handing the dialog to its own thread.
+- Keep each import in a UUID folder under the application data directory. Normalize orientation and save lossless RGBA PNG frames at up to 1600 pixels on the long edge. Store frame durations separately. Save the settings manifest last so partial imports stay out of the library. Removing an import moves the app copy into a folder prefixed with `removed-` for recovery. The original stays untouched.
+- Decode and convert on a worker. Cache by source identity, dimensions, tone controls and monochrome tint. Discard superseded previews. Apply motion to the cached tiles, leaving GIF and WebP playback at source speed. Reduce motion freezes playback and procedural effects. Reduce flashing disables sparkle and glitch pulses. User-supplied animations may still contain flashing.
+- Request Windows thumbnails on demand, scoped to the current media session track. Keep artwork in memory and use Midnight Ridge when the player supplies no usable cover. Default to fitting square covers toward the right to preserve the lyric column. Imported files default to a centered crop with procedural effects off.
+- The silent mock tracks exercise both cases. Night Signal uses an original sunset test pattern. Blue Hour has no thumbnail. MP4 and WebM import remain possible future work requiring video decoding. No video decoder ships with the app.
+
+[Image studio controls and verification](CHECKPOINT-9.md)

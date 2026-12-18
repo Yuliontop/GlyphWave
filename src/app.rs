@@ -97,6 +97,7 @@ impl Interface {
     fn hit(&mut self, grid: &Grid, point: Point) -> Option<Action> {
         match self.nav.screen {
             Screen::Menu => self.menu.point(&grid.ui, point),
+            Screen::Settings if self.panel.images.open() => None,
             Screen::Settings => ui::back(grid.ui.cols)
                 .0
                 .contains(point)
@@ -161,7 +162,13 @@ impl Interface {
             };
             if stage && let Some(media) = &self.media {
                 self.stage.update(&mut ctx);
-                self.stage.draw(&mut grid.background);
+                let image = self
+                    .panel
+                    .images
+                    .active(&mut grid.background, &ctx, settings);
+                if !image {
+                    self.stage.draw(&mut grid.background)
+                }
                 if let Some(lyrics) = &mut self.lyrics {
                     lyrics.stage_scene(self.stage.kind);
                     lyrics.draw(
@@ -177,7 +184,7 @@ impl Interface {
                         self.cursor,
                         t,
                         lyrics.options.style,
-                        self.stage.name(),
+                        self.panel.images.stage_name(settings),
                     );
                     self.dock.badge(&mut grid.ui, lyrics.badge(t), t);
                 }
@@ -260,6 +267,10 @@ impl App {
         let mut ui = Interface::new(media, &settings)?;
         ui.dock.auto_hide = settings.auto_hide_dock;
         ui.stage.configure(&settings);
+        if !pattern && let Some(path) = std::env::args_os().skip_while(|a| a != "--import").nth(1) {
+            ui.nav.apply(Action::Settings);
+            ui.panel.import(path.into());
+        }
         Ok(Self {
             ui,
             pattern,
@@ -370,6 +381,12 @@ impl App {
                 }
             }
         }
+        self.ui.panel.images.poll(
+            self.start.elapsed().as_secs_f64(),
+            &mut self.settings,
+            self.ui.media.as_ref(),
+            &gpu.window,
+        );
         let limit = effective_limit(
             self.settings.fps,
             self.settings.vsync,
@@ -388,7 +405,7 @@ impl App {
             }
         }
         if gpu.draw(&self.settings)? && self.pacer.presented() && self.settings.show_fps {
-            tracing::info!(fps=format_args!("{:.2}",self.pacer.fps),cap=self.settings.fps,vsync=self.settings.vsync,hz=?self.hz,focused=self.focused,cols=gpu.grid.ui.cols,rows=gpu.grid.ui.rows,scene=self.ui.stage.name(),"Frame sample");
+            tracing::info!(fps=format_args!("{:.2}",self.pacer.fps),cap=self.settings.fps,vsync=self.settings.vsync,hz=?self.hz,focused=self.focused,cols=gpu.grid.ui.cols,rows=gpu.grid.ui.rows,scene=self.ui.panel.images.stage_name(&self.settings),"Frame sample");
         }
         Ok(())
     }
@@ -438,8 +455,15 @@ impl ApplicationHandler for App {
                 self.hidden = hidden;
                 self.pacer = Pacer::new();
             }
+            WindowEvent::DroppedFile(path) if !self.pattern => {
+                if self.ui.nav.screen != Screen::Settings {
+                    self.ui.activate(events, Action::Settings)
+                }
+                self.ui.panel.import(path)
+            }
             WindowEvent::Focused(focused) => {
                 if !focused {
+                    self.ui.panel.images.release();
                     self.ui.dock.cancel();
                 }
                 self.focused = focused;
@@ -450,6 +474,7 @@ impl ApplicationHandler for App {
             WindowEvent::CursorMoved { position, .. } if !self.pattern => {
                 let at = gpu.cursor(position);
                 self.ui.cursor = Some(at);
+                self.ui.panel.images.drag(at);
                 if self.ui.nav.screen == Screen::Menu {
                     self.ui
                         .field
@@ -494,6 +519,7 @@ impl ApplicationHandler for App {
             } if !self.pattern => {
                 let t = self.start.elapsed().as_secs_f64();
                 if state == ElementState::Released {
+                    self.ui.panel.images.release();
                     if let Some(m) = &self.ui.media {
                         self.ui.dock.release(m, t);
                     }
@@ -502,7 +528,7 @@ impl ApplicationHandler for App {
                         && let Some(m) = &self.ui.media
                     {
                         if self.ui.dock.scene_hit(&gpu.grid.ui, at, t) {
-                            self.settings.scene = self.settings.scene.next(self.shift);
+                            self.ui.panel.images.cycle(&mut self.settings, self.shift);
                             self.ui.dock.wake(t);
                             None
                         } else if self.ui.dock.style_hit(&gpu.grid.ui, at, t) {
@@ -544,7 +570,9 @@ impl ApplicationHandler for App {
                 };
                 if event.repeat
                     && (self.ui.nav.screen != Screen::Settings
-                        || !matches!(key, ArrowUp | ArrowDown | Backspace))
+                        || !(matches!(key, ArrowUp | ArrowDown | Backspace)
+                            || self.ui.panel.images.open()
+                                && matches!(key, ArrowLeft | ArrowRight)))
                 {
                     return;
                 }
@@ -573,9 +601,11 @@ impl ApplicationHandler for App {
                     let t = self.start.elapsed().as_secs_f64();
                     self.ui.dock.key(m, key, self.shift, t);
                     if key == KeyB {
-                        self.settings.scene = self.settings.scene.next(self.shift);
+                        self.ui.panel.images.cycle(&mut self.settings, self.shift);
                         if gpu.grid.ui.cols < 60 {
-                            self.ui.dock.notify(t, self.settings.scene.label());
+                            self.ui
+                                .dock
+                                .notify(t, self.ui.panel.images.label(&self.settings));
                         }
                     }
                     if matches!(key, ArrowUp | ArrowDown)

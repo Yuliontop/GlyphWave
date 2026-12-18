@@ -14,12 +14,14 @@ const SONGS: [(&str, f64, &str); 2] = [
 
 pub struct Mock {
     index: usize,
+    art: Arc<Artwork>,
     playback: PlaybackState,
 }
 impl Mock {
     pub fn new() -> Self {
         Self {
             index: 0,
+            art: Default::default(),
             playback: PlaybackState {
                 position: 0.,
                 at: Instant::now(),
@@ -43,7 +45,17 @@ impl NowPlaying for Mock {
             self.playback.at = now;
         }
         let (name, duration, lrc) = SONGS[self.index];
+        if self.index == 0 {
+            self.art.bytes.get_or_init(|| {
+                Arc::from(include_bytes!("../../assets/night-signal.png").as_slice())
+            });
+        }
         Ok(Some(Report {
+            art: if self.index == 0 {
+                self.art.clone()
+            } else {
+                Default::default()
+            },
             controls: Controls {
                 previous: true,
                 next: true,

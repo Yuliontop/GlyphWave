@@ -27,22 +27,46 @@ pub async fn run(
     unsafe { RoInitialize(RO_INIT_MULTITHREADED)? };
     let _apartment = Apartment;
     let manager = Manager::RequestAsync()?.await?;
-    watch_player(
-        Windows {
-            source: std::env::args_os()
-                .skip_while(|arg| arg != "--source")
-                .nth(1)
-                .map(|s| s.to_string_lossy().into_owned())
-                .or_else(|| (!source.is_empty()).then_some(source)),
-            manager,
-            subscriptions: None,
-            active: None,
-            timeline: None,
-        },
-        tx,
-        rx,
-    )
-    .await
+    tokio::task::LocalSet::new()
+        .run_until(watch_player(
+            Windows {
+                source: std::env::args_os()
+                    .skip_while(|arg| arg != "--source")
+                    .nth(1)
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .or_else(|| (!source.is_empty()).then_some(source)),
+                manager,
+                subscriptions: None,
+                active: None,
+                timeline: None,
+                cover: Default::default(),
+                fetching: None,
+                attempts: 0,
+            },
+            tx,
+            rx,
+        ))
+        .await
+}
+
+async fn read_cover(
+    reference: windows::Storage::Streams::IRandomAccessStreamReference,
+) -> Result<Arc<[u8]>> {
+    use windows::Storage::Streams::DataReader;
+    let stream = reference.OpenReadAsync()?.await?;
+    let size = stream.Size()?;
+    anyhow::ensure!(
+        (1..=12 * 1024 * 1024).contains(&size),
+        "Invalid media thumbnail size"
+    );
+    let reader = DataReader::CreateDataReader(&stream.GetInputStreamAt(0)?)?;
+    anyhow::ensure!(
+        reader.LoadAsync(size as u32)?.await? == size as u32,
+        "Incomplete media thumbnail"
+    );
+    let mut bytes = vec![0; size as usize];
+    reader.ReadBytes(&mut bytes)?;
+    Ok(bytes.into())
 }
 
 struct Windows {
@@ -51,6 +75,9 @@ struct Windows {
     subscriptions: Option<(i64, i64)>,
     active: Option<Session>,
     timeline: Option<Published>,
+    cover: Arc<Artwork>,
+    fetching: Option<tokio::task::JoinHandle<()>>,
+    attempts: u8,
 }
 
 // Some players acknowledge a seek before publishing a usable timeline.
@@ -312,9 +339,38 @@ impl NowPlaying for Windows {
         }
         let track = sample.track.clone();
         let state = sample.state;
+        if self.timeline.as_ref().is_none_or(|p| p.track != track) {
+            if let Some(handle) = self.fetching.take() {
+                handle.abort()
+            }
+            self.cover = Default::default();
+            self.attempts = 0;
+        }
+        // The WinRT stream stays in the media apartment. A slow thumbnail
+        // must never hold up a position update, seek or pause.
+        if self
+            .cover
+            .requested
+            .load(std::sync::atomic::Ordering::Relaxed)
+            && self.cover.bytes.get().is_none()
+            && self.attempts < 3
+            && self.fetching.as_ref().is_none_or(|h| h.is_finished())
+            && let Ok(reference) = props.Thumbnail()
+        {
+            self.attempts += 1;
+            let target = self.cover.clone();
+            self.fetching = Some(tokio::task::spawn_local(async move {
+                if let Ok(Ok(bytes)) =
+                    tokio::time::timeout(Duration::from_secs(3), read_cover(reference)).await
+                {
+                    let _ = target.bytes.set(bytes);
+                }
+            }));
+        }
         self.timeline = Some(sample);
         self.active = session;
         Ok(Some(Report {
+            art: self.cover.clone(),
             track,
             controls,
             state,
