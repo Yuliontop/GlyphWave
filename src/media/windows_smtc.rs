@@ -30,11 +30,7 @@ pub async fn run(
     tokio::task::LocalSet::new()
         .run_until(watch_player(
             Windows {
-                source: std::env::args_os()
-                    .skip_while(|arg| arg != "--source")
-                    .nth(1)
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .or_else(|| (!source.is_empty()).then_some(source)),
+                source: (!source.is_empty()).then_some(source),
                 manager,
                 subscriptions: None,
                 active: None,
@@ -42,6 +38,7 @@ pub async fn run(
                 cover: Default::default(),
                 fetching: None,
                 attempts: 0,
+                labels: Default::default(),
             },
             tx,
             rx,
@@ -70,6 +67,7 @@ async fn read_cover(
 }
 
 struct Windows {
+    labels: std::cell::RefCell<std::collections::HashMap<String, String>>,
     manager: Manager,
     source: Option<String>,
     subscriptions: Option<(i64, i64)>,
@@ -172,6 +170,17 @@ fn status(s: &Session) -> Option<Status> {
 }
 
 fn source_name(id: &str) -> String {
+    // Some desktop browsers publish an opaque application ID. Resolve it
+    // through the local AppsFolder, retaining the exact ID for pinning.
+    if id
+        .split(';')
+        .next()
+        .is_some_and(|v| v.len() >= 12 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+        && id.bytes().all(|v| v.is_ascii_alphanumeric() || v == b';')
+        && let Some(label) = app_label(id)
+    {
+        return label;
+    }
     let simple = id
         .rsplit(['/', '\\'])
         .next()
@@ -193,7 +202,33 @@ fn source_name(id: &str) -> String {
     }
     simple.split(['!', '_']).next().unwrap_or(simple).to_owned()
 }
+fn app_label(id: &str) -> Option<String> {
+    use windows::{
+        Win32::{
+            System::Com::CoTaskMemFree,
+            UI::Shell::{IShellItem, SHCreateItemFromParsingName, SIGDN_NORMALDISPLAY},
+        },
+        core::HSTRING,
+    };
+    let path = HSTRING::from(format!(r"shell:AppsFolder\{id}"));
+    // The session thread owns a COM apartment. The shell allocates the
+    // display name with CoTaskMemAlloc; copy it before releasing the buffer.
+    unsafe {
+        let item: IShellItem = SHCreateItemFromParsingName(&path, None).ok()?;
+        let name = item.GetDisplayName(SIGDN_NORMALDISPLAY).ok()?;
+        let label = name.to_string().ok();
+        CoTaskMemFree(Some(name.0.cast()));
+        label.filter(|s| !s.trim().is_empty())
+    }
+}
 impl Windows {
+    fn label(&self, id: &str) -> String {
+        self.labels
+            .borrow_mut()
+            .entry(id.into())
+            .or_insert_with(|| source_name(id))
+            .clone()
+    }
     fn choose(&self) -> Result<Option<Session>> {
         let matches = |s: &Session| {
             self.source.as_ref().is_none_or(|id| {
@@ -240,7 +275,7 @@ impl NowPlaying for Windows {
         for i in 0..sessions.Size().unwrap_or(0) {
             if let Ok(id) = sessions.GetAt(i).and_then(|s| s.SourceAppUserModelId()) {
                 let id = id.to_string_lossy();
-                result.push((id.clone(), source_name(&id)));
+                result.push((id.clone(), self.label(&id)));
             }
         }
         result.sort();
@@ -298,7 +333,7 @@ impl NowPlaying for Windows {
             }
         }
         let track = TrackInfo {
-            source: source_name(&s.SourceAppUserModelId()?.to_string_lossy()),
+            source: self.label(&s.SourceAppUserModelId()?.to_string_lossy()),
             title: props.Title()?.to_string_lossy(),
             artist: props.Artist()?.to_string_lossy(),
             album: props.AlbumTitle()?.to_string_lossy(),

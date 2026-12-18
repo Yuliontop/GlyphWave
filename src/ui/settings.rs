@@ -41,6 +41,10 @@ enum Item {
     Backup,
     Order,
     Player,
+    #[cfg(feature = "spotify")]
+    ClientId,
+    #[cfg(feature = "spotify")]
+    Spotify,
     Hide,
     Flashes,
     Reduced,
@@ -86,6 +90,10 @@ const ITEMS: &[Item] = &[
     Order,
     Group(3),
     Player,
+    #[cfg(feature = "spotify")]
+    ClientId,
+    #[cfg(feature = "spotify")]
+    Spotify,
     Hide,
     Group(4),
     Flashes,
@@ -110,7 +118,41 @@ fn source_name<'a>(s: &'a Settings, sources: &'a Sources) -> &'a str {
             .map_or("Pinned (idle)", |p| p.1.as_str())
     }
 }
+#[cfg(feature = "spotify")]
+fn client_id(s: &Settings) -> String {
+    if !s.spotify_client_id.is_empty() {
+        return s.spotify_client_id.clone();
+    }
+    std::env::var("GLYPHWAVE_SPOTIFY_CLIENT_ID")
+        .unwrap_or_default()
+        .trim()
+        .to_owned()
+}
+#[cfg(feature = "spotify")]
+fn valid_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+#[cfg(feature = "spotify")]
+fn spotify_blocked(s: &Settings) -> Option<&'static str> {
+    if std::env::args_os().any(|v| v == "--mock" || v == "--offline") {
+        Some("Offline")
+    } else if !s.source.is_empty() || std::env::args_os().any(|v| v == "--source") {
+        Some("Use Auto first")
+    } else {
+        None
+    }
+}
 impl Item {
+    fn is_client_id(self) -> bool {
+        #[cfg(feature = "spotify")]
+        {
+            self == ClientId
+        }
+        #[cfg(not(feature = "spotify"))]
+        {
+            false
+        }
+    }
     fn label(self) -> &'static str {
         match self {
             Group(i) => GROUPS[i],
@@ -137,6 +179,10 @@ impl Item {
             Backup => "NetEase (experimental)",
             Order => "Provider order",
             Player => "Playback source",
+            #[cfg(feature = "spotify")]
+            ClientId => "Spotify client ID",
+            #[cfg(feature = "spotify")]
+            Spotify => "Connect Spotify",
             Hide => "Auto-hide dock",
             Flashes => "Reduce flashing",
             Reduced => "Reduce motion",
@@ -197,13 +243,21 @@ impl Item {
                 "Search LRCLIB for lyrics using track metadata. Disabled providers are skipped, including cached results."
             }
             Backup => {
-                "Experimental, unofficial service. Sends the artist and title to NetEase when queried. Keep LRCLIB first to use it only on missing or untimed results."
+                "Uses unofficial NetEase endpoints. May stop working. Sends artist and title when queried. Keep LRCLIB first to share only missing or untimed results."
             }
             Order => {
                 "The first enabled source with timed lyrics wins. Putting NetEase first shares each lookup with that service when enabled."
             }
             Player => {
-                "Choose Auto to follow Windows or pin an active app. A closed pinned app stays selected until you change it."
+                "Auto follows your system player. Pin an app to follow only that source. A closed pinned app stays selected until you change it."
+            }
+            #[cfg(feature = "spotify")]
+            ClientId => {
+                "Enter the 32 hexadecimal digits from your Spotify app or set GLYPHWAVE_SPOTIFY_CLIENT_ID. Register http://127.0.0.1:43829/callback as the redirect. Never enter a secret."
+            }
+            #[cfg(feature = "spotify")]
+            Spotify => {
+                "Optional browser sign-in for playback sync and control. Choose Auto first. Press Enter to connect, cancel or disconnect. Sign-in lasts until you quit or change source."
             }
             Hide => {
                 "Hide playback controls after four seconds. Move the pointer to bring them back."
@@ -216,7 +270,7 @@ impl Item {
             }
             Contrast => "Brighten surrounding lines and darken the scene behind lyrics.",
             Version => {
-                "An ASCII lyric player for Windows. Reads the current media session without recording audio."
+                "An ASCII lyric player for Windows, Linux and macOS. Reads the current media session without recording audio."
             }
             Credits => {
                 "Lyrics and timing from LRCLIB and optionally NetEase Cloud Music. Rights remain with the respective owners."
@@ -285,6 +339,15 @@ impl Item {
             }
             .into(),
             Player => source_name(s, src).into(),
+            #[cfg(feature = "spotify")]
+            ClientId => if client_id(s).is_empty() {
+                "Enter ID →"
+            } else {
+                "Configured"
+            }
+            .into(),
+            #[cfg(feature = "spotify")]
+            Spotify => "Connect →".into(),
             Hide => on(s.auto_hide_dock).into(),
             Flashes => on(s.reduce_flashing).into(),
             Reduced => on(s.reduce_motion).into(),
@@ -357,6 +420,10 @@ struct SourcesMenu {
     index: usize,
 }
 pub struct Panel {
+    #[cfg(feature = "spotify")]
+    pub spotify_change: Option<String>,
+    #[cfg(feature = "spotify")]
+    pub spotify_status: &'static str,
     selected: usize,
     top: usize,
     visible: usize,
@@ -373,6 +440,10 @@ impl Default for Panel {
     fn default() -> Self {
         Self {
             selected: 1,
+            #[cfg(feature = "spotify")]
+            spotify_change: None,
+            #[cfg(feature = "spotify")]
+            spotify_status: "",
             top: 0,
             visible: 10,
             hits: vec![],
@@ -457,6 +528,33 @@ impl Panel {
         }
         if dir == 0 {
             match item {
+                #[cfg(feature = "spotify")]
+                ClientId => {
+                    self.editing = Some(String::new());
+                    return;
+                }
+                #[cfg(feature = "spotify")]
+                Spotify => {
+                    if spotify_blocked(s).is_some() {
+                        return;
+                    }
+                    if matches!(
+                        self.spotify_status,
+                        "" | "Retry sign-in" | "Access denied" | "Unavailable"
+                    ) {
+                        let id = client_id(s);
+                        if !valid_id(&id) {
+                            self.selected = ITEMS.iter().position(|v| *v == ClientId).unwrap();
+                            self.follow();
+                            self.editing = Some(String::new());
+                            return;
+                        }
+                        self.spotify_change = Some(id);
+                    } else {
+                        self.spotify_change = Some(String::new())
+                    }
+                    return;
+                }
                 Fps | Accent => {
                     self.editing = Some(String::new());
                     return;
@@ -487,6 +585,19 @@ impl Panel {
                 v.pop();
             }
             Enter | NumpadEnter => {
+                #[cfg(feature = "spotify")]
+                if item == ClientId {
+                    if !v.is_empty() && !valid_id(v) {
+                        self.invalid = true;
+                        return;
+                    }
+                    s.spotify_client_id = v.to_ascii_lowercase();
+                    if !self.spotify_status.is_empty() {
+                        self.spotify_change = Some(String::new())
+                    }
+                    self.cancel();
+                    return;
+                }
                 if item == Fps
                     && let Ok(fps @ 10..=1000) = v.parse::<u32>()
                 {
@@ -517,7 +628,9 @@ impl Panel {
                     .iter()
                     .position(|k| *k == key)
                     .or_else(|| pad.iter().position(|k| *k == key))
-                    && (item == Accent && v.len() < 6 || item == Fps && i < 10 && v.len() < 4)
+                    && (item == Accent && v.len() < 6
+                        || item == Fps && i < 10 && v.len() < 4
+                        || item.is_client_id() && v.len() < 32)
                 {
                     v.push(b"0123456789ABCDEF"[i] as char)
                 }
@@ -790,13 +903,28 @@ impl Panel {
                 format!("{}{}▌", if it == Accent { "#" } else { "" }, buf)
             } else {
                 match it {
+                    #[cfg(feature = "spotify")]
+                    Spotify => spotify_blocked(s)
+                        .unwrap_or(if self.spotify_status.is_empty() {
+                            "Connect →"
+                        } else {
+                            self.spotify_status
+                        })
+                        .into(),
                     Scene => self.images.label(s).into(),
                     Manage => format!("{} saved →", self.images.count()),
                     _ => it.value(s, src),
                 }
             };
             let available = width.saturating_sub(10).min(18).min(width / 2);
-            let v = short(&v, available);
+            let v = if it.is_client_id() && edit.is_some() {
+                let len = width.saturating_sub(15).clamp(5, 33);
+                v.chars()
+                    .skip(v.chars().count().saturating_sub(len))
+                    .collect()
+            } else {
+                short(&v, available)
+            };
             let right_edge = end - 3;
             let left_arrow = right_edge - available - 2;
             let arrows = it.adjustable() && edit.is_none();
@@ -990,13 +1118,17 @@ impl Panel {
             rule(ui, pad, h - 4, w - pad * 2)
         }
         let hint = if self.invalid {
-            if item == Accent {
+            if item.is_client_id() {
+                "Use a 32-digit hexadecimal Spotify client ID"
+            } else if item == Accent {
                 "Use 6 digits, e.g. 64F6CF"
             } else {
                 "Enter 10 to 1000 FPS"
             }
         } else if self.editing.is_some() {
-            if item == Accent {
+            if item.is_client_id() {
+                "Client ID   Enter save   Esc cancel   Blank clears"
+            } else if item == Accent {
                 "RRGGBB   Enter save   Esc cancel"
             } else {
                 "Custom FPS   10 - 1000   Enter save   Esc cancel"
@@ -1227,6 +1359,29 @@ mod tests {
         assert_eq!(s.source, "test-id");
         press(&mut p, &mut s, &[Enter, ArrowUp, Enter]);
         assert!(s.source.is_empty());
+    }
+    #[test]
+    #[cfg(feature = "spotify")]
+    fn spotify_needs_explicit_connect_and_respects_pin() {
+        let mut p = Panel::default();
+        let mut s = Settings::default();
+        p.jump(3);
+        press(&mut p, &mut s, &[ArrowDown, Enter, Digit1, Enter]);
+        assert!(p.invalid);
+        press(&mut p, &mut s, &[Backspace]);
+        press(&mut p, &mut s, &[KeyA; 32]);
+        press(&mut p, &mut s, &[Enter, ArrowDown]);
+        assert_eq!(s.spotify_client_id, "a".repeat(32));
+        assert!(p.spotify_change.is_none());
+        s.source = "pinned".into();
+        press(&mut p, &mut s, &[Enter]);
+        assert!(p.spotify_change.is_none());
+        s.source.clear();
+        press(&mut p, &mut s, &[Enter]);
+        assert_eq!(p.spotify_change.take(), Some(s.spotify_client_id.clone()));
+        p.spotify_status = "Connected";
+        press(&mut p, &mut s, &[Enter]);
+        assert_eq!(p.spotify_change, Some(String::new()));
     }
     #[test]
     fn click_preview_and_reverse_preserve_other_values() {

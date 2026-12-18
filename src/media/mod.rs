@@ -1,7 +1,10 @@
 mod clock;
+#[cfg(target_os = "linux")]
 mod linux_mpris;
+#[cfg(target_os = "macos")]
 mod macos_remote;
 mod mock;
+#[cfg(feature = "spotify")]
 mod spotify_api;
 #[cfg(windows)]
 mod windows_smtc;
@@ -44,6 +47,63 @@ impl Controls {
 struct Artwork {
     requested: std::sync::atomic::AtomicBool,
     bytes: std::sync::OnceLock<Arc<[u8]>>,
+    #[cfg(any(target_os = "linux", feature = "spotify"))]
+    started: std::sync::atomic::AtomicBool,
+}
+#[cfg(any(target_os = "linux", feature = "spotify"))]
+impl Artwork {
+    fn load_url(self: &Arc<Self>, location: &str, offline: bool) {
+        use std::sync::atomic::Ordering;
+        if !self.requested.load(Ordering::Relaxed) || self.started.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let target = self.clone();
+        let location = location.to_owned();
+        tokio::spawn(async move {
+            if let Ok(data) = Self::read(&location, offline).await {
+                let _ = target.bytes.set(data.into());
+            }
+        });
+    }
+    async fn read(location: &str, offline: bool) -> Result<Vec<u8>> {
+        const LIMIT: usize = 12 * 1024 * 1024;
+        let url = reqwest::Url::parse(location)?;
+        #[cfg(target_os = "linux")]
+        if url.scheme() == "file" {
+            let path = url.to_file_path().ok().context("Nonlocal cover")?;
+            return tokio::task::spawn_blocking(move || {
+                use std::io::Read;
+                let meta = std::fs::metadata(&path)?;
+                anyhow::ensure!(
+                    meta.is_file() && meta.len() <= LIMIT as u64,
+                    "Invalid cover"
+                );
+                let mut data = Vec::new();
+                std::fs::File::open(path)?
+                    .take(LIMIT as u64 + 1)
+                    .read_to_end(&mut data)?;
+                anyhow::ensure!(data.len() <= LIMIT, "Large cover");
+                Ok(data)
+            })
+            .await?;
+        }
+        anyhow::ensure!(!offline && url.scheme() == "https", "Remote cover disabled");
+        let mut res = reqwest::Client::builder()
+            .user_agent("GlyphWave/0.1 (album artwork)")
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(5))
+            .build()?
+            .get(url)
+            .send()
+            .await?
+            .error_for_status()?;
+        let mut bytes = vec![];
+        while let Some(chunk) = res.chunk().await? {
+            anyhow::ensure!(bytes.len() + chunk.len() <= LIMIT, "Large cover");
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes)
+    }
 }
 #[derive(Clone)]
 struct Report {
@@ -63,12 +123,16 @@ pub enum Command {
 
 struct Request(u64, Operation);
 enum Operation {
+    #[cfg(feature = "spotify")]
+    Spotify(String),
     Control(Command, Instant),
     Offset(i32),
     Pin(String),
 }
 #[derive(Clone, Default)]
 struct Feed {
+    #[cfg(feature = "spotify")]
+    spotify: &'static str,
     handled: Option<Instant>,
     generation: u64,
     rejected: u64,
@@ -141,8 +205,22 @@ async fn watch_player(
     let mut rejected = 0;
     let mut handled = None;
     let mut controls = Controls::default();
+    #[cfg(feature = "spotify")]
+    let mut link: Option<spotify_api::Link> = None;
     loop {
-        let sample = tokio::time::timeout(Duration::from_millis(750), player.snapshot()).await;
+        #[cfg(feature = "spotify")]
+        let (spotify, remote) = link
+            .as_ref()
+            .map(spotify_api::Link::update)
+            .unwrap_or_default();
+        let sample = async {
+            #[cfg(feature = "spotify")]
+            if let Some(report) = remote.as_ref() {
+                return Ok(Ok(Some(report.clone())));
+            }
+            tokio::time::timeout(Duration::from_millis(750), player.snapshot()).await
+        }
+        .await;
         match sample {
             Ok(Ok(report)) => {
                 failures = 0;
@@ -164,6 +242,8 @@ async fn watch_player(
                 }
                 if tx
                     .send(Feed {
+                        #[cfg(feature = "spotify")]
+                        spotify,
                         report,
                         handled,
                         generation,
@@ -192,6 +272,8 @@ async fn watch_player(
                     }
                     controls = Controls::default();
                     tx.send_replace(Feed {
+                        #[cfg(feature = "spotify")]
+                        spotify,
                         generation,
                         rejected,
                         unavailable: true,
@@ -207,12 +289,30 @@ async fn watch_player(
             request=commands.recv()=>{
                 let Some(Request(id,op))=request else {break};
                 if let Operation::Control(_,sent)=&op {handled=Some(*sent);}
-                if !matches!(op,Operation::Pin(_)) && (id!=generation || failures>0) {rejected+=1;continue;}
+                if matches!(op,Operation::Control(..)|Operation::Offset(_)) && (id!=generation || failures>0) {rejected+=1;continue;}
                 match op {
-                    Operation::Pin(source)=>player.pin(source),
+                    #[cfg(feature="spotify")]
+                    Operation::Spotify(id)=>{
+                        link=None;
+                        if !id.is_empty() && !std::env::args_os().any(|a|a=="--offline"||a=="--mock"){
+                            link=Some(spotify_api::Link::start(id,wake.clone()));
+                        }
+                    }
+                    Operation::Pin(source)=>{
+                        #[cfg(feature="spotify")]
+                        {link=None;}
+                        player.pin(source)
+                    },
                     Operation::Control(cmd,_)=>{
                         if !controls.allows(cmd) {rejected+=1;continue;}
-                        match tokio::time::timeout(Duration::from_secs(2),player.command(cmd)).await {
+                        let execute=async{
+                            #[cfg(feature="spotify")]
+                            if let (Some(api),Some(report))=(&link,&remote){
+                                return api.send(&report.track,cmd).await
+                            }
+                            player.command(cmd).await
+                        };
+                        match tokio::time::timeout(Duration::from_secs(2),execute).await {
                             Ok(Ok(()))=>tracing::debug!(?cmd,"Playback command accepted"),
                             result=>{rejected+=1;tracing::warn!(?cmd,?result,"Playback command failed");}
                         }
@@ -237,6 +337,20 @@ pub struct Media {
     global_ms: i32,
 }
 impl Media {
+    #[cfg(feature = "spotify")]
+    pub fn spotify(&self, change: Option<String>) -> &'static str {
+        if let Some(id) = change {
+            if self
+                .commands
+                .try_send(Request(self.generation(), Operation::Spotify(id)))
+                .is_err()
+            {
+                return "Unavailable";
+            }
+            return "Updating...";
+        }
+        self.current.spotify
+    }
     pub fn sources(&self) -> &[(String, String)] {
         &self.current.sources
     }
@@ -259,14 +373,23 @@ impl Media {
             .spawn(move || {
                 let run = || -> Result<()> {
                     let rt = tokio::runtime::Builder::new_current_thread()
-                        .enable_time()
+                        .enable_all()
                         .build()?;
                     if mock {
                         return rt.block_on(watch_player(mock::Mock::new(), tx.clone(), rx));
                     }
+                    let source = std::env::args_os()
+                        .skip_while(|v| v != "--source")
+                        .nth(1)
+                        .map(|v| v.to_string_lossy().into_owned())
+                        .unwrap_or(source);
                     #[cfg(windows)]
                     return rt.block_on(windows_smtc::run(tx.clone(), rx, source));
-                    #[cfg(not(windows))]
+                    #[cfg(target_os = "linux")]
+                    return rt.block_on(linux_mpris::run(tx.clone(), rx, source));
+                    #[cfg(target_os = "macos")]
+                    return rt.block_on(macos_remote::run(tx.clone(), rx, source));
+                    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
                     anyhow::bail!("Native media backend unavailable on this platform")
                 };
                 if let Err(error) = run() {

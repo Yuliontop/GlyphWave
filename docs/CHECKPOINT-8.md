@@ -19,7 +19,7 @@ Changes take effect as you edit them. The upper-right indicator shows the save s
 - **Background** previews all ten built-in scenes. Click the preview or its arrows and move your cursor over the image. Motion amount scales scene movement independently of lyric style. See [Phase 9](CHECKPOINT-9.md) for image import, the library and album art.
 - **Lyrics** includes style, size, dimming around text, global offset, translations and providers. Global offset adds to the existing per-song adjustment. Positive offsets advance lyrics. Smaller windows limit maximum lyric size. Translations appear when a matching NetEase sheet includes timed translated lines. Older cached sheets can lack this data.
 - **Providers** start with LRCLIB, then optional NetEase if no timed lyrics were found. NetEase uses unofficial endpoints and receives the artist and title. Moving it first queries it for each eligible lookup when enabled. Switching a provider off skips its cache as well as new requests. **N** toggles NetEase while in Settings.
-- **Playback** follows Windows automatically or pins an active app by its Windows identifier. A closed pinned player stays selected. Pick Auto to resume discovery. The current build has no Spotify Web API feature. Spotify can still appear through Windows media sessions.
+- **Playback** follows Windows automatically or pins an active app by its Windows identifier. A closed pinned player stays selected. Pick Auto to resume discovery. Spotify can appear through Windows media sessions. Phase 10 adds [optional Spotify Web API support](TESTING.md).
 - **Accessibility** includes reduced flashing, reduced motion and high-contrast lyrics. **About** lists the build, data sources and font license.
 
 ## Files and recovery

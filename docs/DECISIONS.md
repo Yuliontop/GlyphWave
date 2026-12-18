@@ -107,3 +107,11 @@
 - The silent mock tracks exercise both cases. Night Signal uses an original sunset test pattern. Blue Hour has no thumbnail. MP4 and WebM import remain possible future work requiring video decoding. No video decoder ships with the app.
 
 [Image studio controls and verification](CHECKPOINT-9.md)
+
+## Phase 10 playback sources
+
+- Native playback stays available without a Spotify developer account. Windows resolves opaque application IDs through AppsFolder for display and keeps the original identifier for pinning. Linux selects among MPRIS sessions. macOS remembers observed bundle IDs and waits when a pinned app loses Now Playing.
+- The optional `spotify` feature uses an explicit browser sign-in with PKCE and a loopback callback. Only the client ID is a settings value. A native pin ends the remote connection. Missing remote playback falls back to system detection.
+- NetEase remains opt-in for new profiles. Existing provider choices are preserved. The settings explain which queries share track metadata.
+
+[Setup and hardware checks](TESTING.md)

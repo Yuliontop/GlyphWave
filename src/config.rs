@@ -129,6 +129,8 @@ pub struct Settings {
     pub netease_enabled: bool,
     pub netease_first: bool,
     pub source: String,
+    #[cfg(feature = "spotify")]
+    pub spotify_client_id: String,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -166,6 +168,8 @@ impl Default for Settings {
             netease_enabled: false,
             netease_first: false,
             source: String::new(),
+            #[cfg(feature = "spotify")]
+            spotify_client_id: String::new(),
         }
     }
 }

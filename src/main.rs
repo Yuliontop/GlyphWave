@@ -18,7 +18,11 @@ fn main() -> Result<()> {
         tracing::warn!(%error,"Using default settings");
         Default::default()
     });
-    tracing::info!(?settings, "Starting Glyphwave");
+    tracing::info!(
+        fps = settings.fps,
+        vsync = settings.vsync,
+        "Starting Glyphwave"
+    );
     let mut app = app::App::new(settings, std::env::args_os().any(|arg| arg == "--pattern"))?;
     EventLoop::new()?.run_app(&mut app)?;
     app.error.map_or(Ok(()), Err)

@@ -370,6 +370,11 @@ impl App {
         }
         if let Some(media) = &mut self.ui.media {
             self.ui.dock.poll(media, self.start.elapsed().as_secs_f64());
+            #[cfg(feature = "spotify")]
+            {
+                let panel = &mut self.ui.panel;
+                panel.spotify_status = media.spotify(panel.spotify_change.take());
+            }
             if let Some(lyrics) = &mut self.ui.lyrics {
                 lyrics.poll(media);
                 if self.pending.is_none()
