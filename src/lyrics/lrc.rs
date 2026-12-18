@@ -85,7 +85,10 @@ fn distribute(out: &mut Vec<Word>, text: &str, start: f64, end: f64, stamped: bo
         let until = if words.peek().is_none() {
             end
         } else {
-            at + (end - start) * 0.85 * weight(text) / total
+            // Avoid rushing the middle of fast lines to leave a large tail.
+            // Explicit word anchors still bound their own intervals.
+            let share = if stamped { 0.85 } else { 0.96 };
+            at + (end - start) * share * weight(text) / total
         };
         out.push(Word {
             text: text.into(),
@@ -255,6 +258,14 @@ mod tests {
         assert!(w[1].end - w[1].start > w[0].end);
         assert!(w[2].end - w[2].start > 0.6);
         assert_eq!(w[2].end, 4.);
+    }
+    #[test]
+    fn line_only_timing_spreads_words_up_to_the_next_cue() {
+        let l = read("[00:13.24]we can run to town\n[00:15.03]next");
+        let words = &l.lines[0].words;
+        assert_eq!(words[0].start, 13.24);
+        assert!(words[4].start > 14.60);
+        assert_eq!(words[4].end, l.lines[1].start);
     }
     #[test]
     fn plain_spacing_and_invalid_input() {

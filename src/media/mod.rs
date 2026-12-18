@@ -79,14 +79,24 @@ trait NowPlaying {
 }
 
 fn offset_path(track: &TrackInfo) -> Option<std::path::PathBuf> {
-    let dirs = directories::ProjectDirs::from("app", "", "Glyphwave")?;
-    let key = format!(
-        "{}|{}|{:.0}",
-        track.artist.trim(),
-        track.title.trim(),
-        track.duration
+    match crate::lyrics::recording_key(track) {
+        Some(key) => offset_file(&key),
+        None => legacy_offset_path(track),
+    }
+}
+fn legacy_offset_path(track: &TrackInfo) -> Option<std::path::PathBuf> {
+    offset_file(
+        &format!(
+            "{}|{}|{:.0}",
+            track.artist.trim(),
+            track.title.trim(),
+            track.duration
+        )
+        .to_lowercase(),
     )
-    .to_lowercase();
+}
+fn offset_file(key: &str) -> Option<std::path::PathBuf> {
+    let dirs = directories::ProjectDirs::from("app", "", "Glyphwave")?;
     let hash = key.bytes().fold(0xcbf29ce484222325_u64, |h, b| {
         (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
     });
@@ -130,8 +140,12 @@ async fn watch_player(
                     generation += 1;
                     active = track.cloned();
                     offset = track
-                        .and_then(offset_path)
-                        .and_then(|p| std::fs::read_to_string(p).ok())
+                        .and_then(|track| {
+                            let read = |path| std::fs::read_to_string(path).ok();
+                            offset_path(track)
+                                .and_then(read)
+                                .or_else(|| legacy_offset_path(track).and_then(read))
+                        })
                         .and_then(|s| s.trim().parse::<i32>().ok())
                         .unwrap_or(0)
                         .clamp(-2000, 2000);
@@ -380,6 +394,37 @@ pub fn timestamp(seconds: f64) -> String {
 mod tests {
     use super::*;
     #[tokio::test]
+    async fn lyric_delay_leaves_position_alone_and_survives_title_cleanup() {
+        let mut player = mock::Mock::new();
+        player.command(Command::PlayPause).await.unwrap();
+        player.command(Command::SeekTo(12.4)).await.unwrap();
+        let mut report = player.snapshot().await.unwrap().unwrap();
+        let original = offset_path(&report.track);
+        report.track.title.push_str(" (Official Audio)");
+        report.track.artist.push_str(" - Topic");
+        assert_eq!(offset_path(&report.track), original);
+        let (tx, feed) = watch::channel(Feed::default());
+        let (commands, _rx) = mpsc::channel(2);
+        let mut media = Media {
+            feed,
+            commands,
+            current: Feed::default(),
+            clock: SyncClock::default(),
+            trace: false,
+            global_ms: 0,
+        };
+        tx.send_replace(Feed {
+            report: Some(report),
+            offset: -1000,
+            ..Default::default()
+        });
+        media.poll();
+        assert_eq!(media.position(), 12.4);
+        assert_eq!(media.song_time(), Some(11.4));
+        assert_eq!(media.preview_time(73.), 72.);
+    }
+
+    #[tokio::test]
     async fn track_changes_and_offsets_reach_the_display_clock() {
         let mut mock = mock::Mock::new();
         mock.command(Command::PlayPause).await.unwrap();
@@ -524,6 +569,16 @@ mod tests {
         assert!(matches!(
             rx.try_recv(),
             Ok(Request(2, Operation::Offset(100)))
+        ));
+        dock.key(&media, KeyCode::BracketLeft, true, 9.1);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Request(2, Operation::Offset(-500)))
+        ));
+        dock.key(&media, KeyCode::BracketRight, true, 9.2);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Request(2, Operation::Offset(500)))
         ));
         for w in 1..160 {
             for h in [1, 3, 5, 10, 20] {

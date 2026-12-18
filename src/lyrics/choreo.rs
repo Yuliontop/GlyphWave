@@ -359,9 +359,13 @@ pub fn prepare(l: &Lyrics, track: &str, impact: &HashSet<String>) -> Program {
             }
             let last = beats.last().unwrap();
             let next = parts.get(i + 1).map_or(part.end, |p| p.start);
-            let fade = (part.end.min(next) + 0.30).max(last.start + 1.2);
+            let hold = (part.end.min(next) + 0.30).max(last.start + 1.2);
             let until =
-                (fade + 0.65).min(parts.get(i + 2).map_or(f64::INFINITY, |p| p.start - LEAD));
+                (hold + 0.72).min(parts.get(i + 2).map_or(f64::INFINITY, |p| p.start - LEAD));
+            // On rapid lines reserve a short crossfade before the two-line
+            // limit retires this one. Never fade before its last word arrives.
+            let last_word = last.spans.last().unwrap().1;
+            let fade = hold.min(until - 0.36).max(last_word);
             phrases.push(Phrase {
                 beats,
                 start: part.start,
@@ -526,6 +530,14 @@ mod tests {
         let lines = &p.score(Style::Cinematic).phrases;
         assert_eq!(lines.len(), 2);
         assert!(lines[1].start > lines[0].start);
+    }
+
+    #[test]
+    fn fast_lines_have_time_to_fade_before_the_next_pair() {
+        let p = plan("[00:01]turn around\n[00:01.70]turn around\n[00:02.2]turn around");
+        let first = &p.score(Style::Cinematic).phrases[0];
+        assert!(first.until - first.fade >= 0.25);
+        assert!(first.until <= 2.2);
     }
 
     #[test]

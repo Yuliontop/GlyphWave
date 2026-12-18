@@ -53,3 +53,10 @@
 - Reserve rectangles for complete phrases, including chunks yet to enter. With at most two live phrases, the free regions above, below and beside the previous rectangle suffice. Prefer a smaller face if a large one would use the last transition row. If space runs out, retire the older phrase first. If a single phrase cannot fit at regular size, prioritize the current chunk.
 - Store double-resolution ASCII in the existing atlas. A flag identifies each quadrant and a small vertical offset animates letters between rows. Custom characters use the existing overflow slots. Stage shake moves the scene and lyrics together while the controls stay fixed.
 - Default to Cinematic with Reduce flashing enabled. The brief landing accent peaks at 18% above the resting color in this mode. Normal playback places heroes at least four seconds apart, or two seconds in Wild. Reduce motion removes the accent, shake and idle movement. The controls change this session only. Keep the timing view on F2 for checking lyric offsets.
+
+## Phase 6 follow-up · Timing and motion
+
+- A line timestamp locates the line. It cannot tell us precisely when each word is sung. Spread estimated word positions over 96% of the available interval instead of 85%, preserving explicit stamps and the exact next line boundary.
+- Keep grouping words for layout. Reveal each word on its own cue and size the entrance to the time available. Crossfade highlights and use fractional pixel motion with interpolation inside the glyph. Reserve fade time when two fast lines follow in succession.
+- Cinematic uses a soft sweep on large words. Keep scrambled glyphs, stepped zoom and camera shake in Wild. Reduce motion still disables displacement. Fade the local background and halo with the letters.
+- Apply track adjustments to the lyric clock only. Store them under the same normalized recording key as the lyrics and fall back to the old metadata key when needed. Keep individual listening choices in the local cache.

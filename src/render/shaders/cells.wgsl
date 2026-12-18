@@ -7,7 +7,7 @@ struct Out {
     @location(0) texel: vec2f,
     @location(1) @interpolate(flat) ink: vec3f,
     @location(2) @interpolate(flat) paper: vec3f,
-    @location(3) tile_y: f32,
+    @location(3) @interpolate(flat) drift: vec2f,
 }
 
 @vertex
@@ -25,17 +25,23 @@ fn vertex(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32,
     // Four adjacent cells can display quadrants of a single large glyph.
     let flags = (packed >> 16u) & 255u;
     let quadrant = vec2u(flags & 1u, (flags >> 1u) & 1u);
-    var uv = select(vec2f(corner), vec2f(corner + quadrant) * 0.5, (flags & 4u) != 0u);
-    // Clip the drifting letter at the fragment, without stretching either half.
-    let fine = i32(flags >> 4u);
+    let uv = select(vec2f(corner), vec2f(corner + quadrant) * 0.5, (flags & 4u) != 0u);
     let scale = select(1., 2., (flags & 4u) != 0u);
-    if fine != 0 { uv.y += (8. - f32(fine)) / (16. * scale); }
-    return Out(vec4f(clip, 0., 1.), vec2f(tile) + uv * vec2f(cell) * select(1., 2., (flags & 8u) != 0u), mix(paper, fg.rgb, fg.a), paper, uv.y);
+    let size = vec2f(cell) * select(1., 2., (flags & 8u) != 0u);
+    let drift = vec2f(f32(flags >> 4u) * size.y / (64. * scale), f32(tile.y) + size.y);
+    return Out(vec4f(clip, 0., 1.), vec2f(tile) + uv * size, mix(paper, fg.rgb, fg.a), paper, drift);
 }
 
 @fragment
 fn fragment(in: Out) -> @location(0) vec4f {
-    let coverage = select(0., textureLoad(atlas, vec2i(in.texel), 0).r, in.tile_y >= 0. && in.tile_y < 1.);
+    // Interpolate only moving lyrics, never sample the next glyph in the atlas.
+    let uv = vec2i(in.texel) + vec2i(0, i32(in.drift.x));
+    var coverage = textureLoad(atlas, uv, 0).r;
+    if in.drift.x > 0. {
+        let edge = i32(in.drift.y);
+        let below = select(0., textureLoad(atlas, uv + vec2i(0, 1), 0).r, uv.y + 1 < edge);
+        coverage = select(0., mix(coverage, below, fract(in.drift.x)), uv.y < edge);
+    }
     let rgb = mix(in.paper, in.ink, coverage);
     return vec4f(select(pow((rgb + 0.055) / 1.055, vec3f(2.4)), rgb / 12.92, rgb <= vec3f(0.04045)), 1.);
 }

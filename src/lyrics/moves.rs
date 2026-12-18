@@ -30,7 +30,7 @@ pub fn mix(mut n: u64) -> u64 {
 impl Enter {
     pub fn choose(style: Style, seed: u64, previous: Option<Self>) -> Self {
         let choices = match style {
-            Style::Calm => &[Self::Ink, Self::Wave, Self::Typewriter][..],
+            Style::Calm | Style::Cinematic => &[Self::Ink, Self::Wave, Self::Typewriter][..],
             _ => &[Self::Typewriter, Self::Ink, Self::Wave, Self::Decode][..],
         };
         let i = seed as usize % choices.len();
@@ -41,7 +41,7 @@ impl Idle {
     pub fn choose(style: Style, seed: u64) -> Self {
         let options = match style {
             Style::Calm => &[Self::Breathe, Self::Still][..],
-            Style::Cinematic => &[Self::Still, Self::Float, Self::Breathe, Self::Shimmer][..],
+            Style::Cinematic => &[Self::Still, Self::Float, Self::Breathe][..],
             Style::Wild => &[Self::Jitter, Self::Breathe, Self::Shimmer][..],
         };
         options[(seed >> 12) as usize % options.len()]
@@ -58,10 +58,10 @@ impl Options {
         if self.reduce_motion { Enter::Ink } else { kind }
     }
     pub fn shake(self, age: f64) -> i32 {
-        if self.style == Style::Calm || self.reduce_motion || !(0.0..0.2).contains(&age) {
+        if self.style != Style::Wild || self.reduce_motion || !(0.0..0.2).contains(&age) {
             return 0;
         }
-        let amp = if self.style == Style::Wild { 3. } else { 2. };
+        let amp = 3.;
         (amp * (age * 91.).sin() * (1. - age / 0.2)).round() as i32
     }
     pub fn flash(self, age: f64) -> f32 {
@@ -72,6 +72,11 @@ impl Options {
         1. + strength * (1. - age as f32 / 0.04)
     }
 }
+pub fn ease(p: f32) -> f32 {
+    let p = p.clamp(0., 1.);
+    p * p * (3. - 2. * p)
+}
+
 pub fn blend(a: Color, b: Color, u: f32) -> Color {
     let f = u.clamp(0., 1.);
     let mut result = a;
@@ -96,11 +101,13 @@ pub struct Letter {
     pub power: f32,
 }
 
+#[derive(Clone, Copy)]
 pub struct Motion {
     pub enter: Enter,
     pub idle: Idle,
     pub exit: Exit,
     pub age: f64,
+    pub duration: f32,
     pub fade: f32,
     pub seed: u64,
     pub width: usize,
@@ -111,90 +118,88 @@ impl Motion {
         if glyph == ' ' || self.fade >= 1. || self.age < -super::choreo::LEAD {
             return None;
         }
-        let mut item = Letter {
-            glyph,
-            y: 0.,
-            power: 1.,
-        };
         let n = mix(self.seed ^ i as u64);
         let phase = self.age as f32;
         let pos = i as f32 / self.width.max(1) as f32;
-        let p = (1. + phase / super::choreo::LEAD as f32).clamp(0., 1.);
         let enter = self.options.entrance(self.enter);
-        if p < 1. {
-            match enter {
-                Enter::Typewriter => {
-                    let cursor = (p * self.width as f32) as usize;
-                    if i > cursor {
-                        return None;
-                    }
-                    if i == cursor {
-                        item.glyph = '▌';
-                    }
+        let wild = self.options.style == Style::Wild && !self.options.reduce_motion;
+        // Layout still anticipates the next cue. Only large accents have a
+        // visible lead-in. Supporting words follow their own vocal onsets.
+        let p = if enter == Enter::Slam {
+            (phase + super::choreo::LEAD as f32)
+                / if wild {
+                    super::choreo::LEAD as f32
+                } else {
+                    0.16
                 }
-                Enter::Decode => {
-                    let noise = b"#$01+*%&?";
-                    if pos > p * 0.85 {
-                        item.glyph =
-                            noise[mix(n ^ ((p * 5.) as u64)) as usize % noise.len()] as char;
-                    }
-                    item.power = 0.5 + 0.5 * p;
-                }
-                Enter::Ink => item.power = (p * 1.75 - pos * 0.75).clamp(0., 1.),
-                Enter::Wave => {
-                    item.y = (1. - p) * (2. + (pos * 6.).sin());
-                    item.power = p;
-                }
-                Enter::Slam => item.power = p,
+        } else {
+            phase / self.duration
+        };
+        if p <= 0. {
+            return None;
+        }
+        let stagger = match enter {
+            Enter::Typewriter => 0.48,
+            Enter::Ink => 0.26,
+            Enter::Wave => 0.34,
+            Enter::Decode => 0.22,
+            Enter::Slam => 0.,
+        };
+        let arrival = ease((p - pos * stagger) / (1. - stagger));
+        let mut item = Letter {
+            glyph,
+            y: 0.,
+            power: arrival,
+        };
+        if p < 1. && wild {
+            if enter == Enter::Decode && arrival < 0.62 {
+                let noise = b"#$01+*%&?";
+                item.glyph = noise[mix(n ^ ((p * 4.) as u64)) as usize % noise.len()] as char;
+            } else if enter == Enter::Typewriter && arrival < 0.28 {
+                item.glyph = '▌';
             }
         }
         if !self.options.reduce_motion {
-            if enter == Enter::Wave {
-                item.y += 0.27 * (pos * 5. + phase * 2.).sin();
-            }
             let angle = phase * 2.2 + (self.seed % 31) as f32;
+            let mut lift = 0.08;
+            if enter == Enter::Wave {
+                lift += 0.064 * (pos * 3. + phase * 2.).sin();
+            }
             match self.idle {
                 Idle::Still => {}
-                Idle::Breathe => item.power *= 0.94 + 0.06 * angle.cos(),
-                Idle::Float => item.y += 0.3 * angle.sin(),
+                Idle::Breathe => item.power *= 0.97 + 0.03 * angle.cos(),
+                Idle::Float => lift += 0.045 * angle.sin(),
                 Idle::Shimmer => {
-                    if i == mix(self.seed ^ (phase.max(0.) as u64)) as usize % self.width.max(1)
-                        && phase.fract() < 0.12
-                    {
-                        item.power *= 1.12;
+                    if i == mix(self.seed ^ (phase.max(0.) as u64)) as usize % self.width.max(1) {
+                        item.power *=
+                            1. + 0.09 * (phase.fract() * std::f32::consts::PI).sin().powi(2);
                     }
                 }
-                Idle::Jitter => item.y += 0.105 * (phase * 21. + pos * 3.).sin(),
+                Idle::Jitter => lift += 0.08 * (phase * 21. + pos * 3.).sin(),
             }
+            item.y = -lift * arrival;
         }
         let f = self.fade;
         if f > 0. {
             let noise = (n % 1024) as f32 / 1024.;
-            let exit = if self.options.reduce_motion {
-                Exit::Dissolve
-            } else {
-                self.exit
-            };
-            match exit {
-                Exit::Dissolve => {
-                    if f > noise + 0.18 {
-                        return None;
+            if !self.options.reduce_motion {
+                match self.exit {
+                    Exit::Dissolve => {
+                        if wild && f > 0.42 + noise * 0.45 {
+                            item.glyph = '·';
+                        }
+                        item.power *= 1. - ease((f - noise * 0.24) / 0.76);
                     }
-                    if f > noise * 0.8 {
-                        item.glyph = if f < 0.4 {
-                            '+'
-                        } else if f < 0.7 {
-                            '·'
-                        } else {
-                            '.'
-                        };
+                    Exit::Drift => {
+                        item.y -= ease(f) * (0.09 + noise * 0.05);
+                        item.power *= 1. - ease(f);
                     }
                 }
-                Exit::Drift => item.y -= f * f * (1. + noise * 2.),
+            } else {
+                item.power *= 1. - ease(f);
             }
-            item.power *= (1. - f).powi(2);
         }
-        (item.power > 0.03).then_some(item)
+        (item.power > 0.008).then_some(item)
     }
 }
 
@@ -211,6 +216,9 @@ mod tests {
         assert_eq!(slam_scale(-0.08), 1.3);
         assert_eq!(slam_scale(0.), 1.);
         assert!(o.flash(0.) <= 1.30 && o.flash(0.05) == 1.);
+        assert_eq!(o.shake(0.012), 0);
+        o.style = Style::Wild;
+        assert_ne!(o.shake(0.012), 0);
         assert_eq!(o.shake(0.21), 0);
         o.reduce_motion = true;
         assert_eq!(o.flash(0.), 1.);

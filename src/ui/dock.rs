@@ -172,7 +172,16 @@ impl Dock {
             self.cancel();
             self.toast = None;
         } else if offset != m.offset() {
-            self.notify(t, format!("Lyric offset  {:+} ms", m.offset()));
+            let offset = m.offset();
+            self.notify(
+                t,
+                if offset == 0 {
+                    "Lyrics  ·  Original timing".into()
+                } else {
+                    let direction = if offset < 0 { "later" } else { "earlier" };
+                    format!("Lyrics  ·  {} ms {direction}", offset.abs())
+                },
+            );
         }
         if failed != m.rejected() {
             self.notify(t, "Player declined the action");
@@ -262,7 +271,8 @@ impl Dock {
                 }
             }
             BracketLeft | BracketRight => {
-                let step = if key == BracketLeft { -100 } else { 100 };
+                let amount = if shift { 500 } else { 100 };
+                let step = if key == BracketLeft { -amount } else { amount };
                 if !m.adjust_offset(step) {
                     self.notify(t, "No active track");
                 } else if (m.offset() + step).abs() > 2000 {

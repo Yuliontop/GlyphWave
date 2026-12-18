@@ -321,6 +321,13 @@ impl Stage {
                             let len = (b.width() - i / w * w).min(w);
                             let x = (layer.cols - len) / 2 + i % w;
                             let y = (layer.rows - h) / 2 + i / w;
+                            if b.spans
+                                .iter()
+                                .find(|span| i < span.0)
+                                .is_some_and(|span| t < span.1)
+                            {
+                                break;
+                            }
                             let ink = if b.current(i, t) {
                                 palette(score.style, index).0
                             } else {
@@ -341,7 +348,7 @@ impl Stage {
                 ((t - line.fade) / (line.until - line.fade).max(0.01)).clamp(0., 1.) as f32;
             let age = t - score.phrases[newest].start;
             let outgoing = if index < newest {
-                1. - 0.32 * (age / 0.4).clamp(0., 1.) as f32
+                1. - 0.32 * moves::ease((age / 0.45) as f32)
             } else {
                 1.
             };
@@ -355,6 +362,7 @@ impl Stage {
                     idle: beat.idle,
                     exit: beat.exit,
                     age: t - beat.start,
+                    duration: 0.26,
                     fade: fading,
                     seed: beat.seed,
                     width: beat.width(),
@@ -396,9 +404,15 @@ struct Brush<'a> {
     colors: (Color, Color),
     gain: f32,
 }
+fn faded(ink: Color, power: f32) -> Color {
+    let mut color = moves::light(ink, power.max(1.));
+    color[3] = (255. * power) as u8;
+    color
+}
+
 fn text_cell(ch: char, color: Color, flags: u8, extra: &[char]) -> Cell {
     let c = super::display(ch);
-    let mut cell = Cell::new(c, color, [7, 12, 25, 246]);
+    let mut cell = Cell::new(c, color, [7, 12, 25, color[3].min(246)]);
     if flags & 4 != 0 && c.is_ascii_graphic() {
         cell.glyph = crate::render::atlas::large_glyph(c);
         cell.flags = 8;
@@ -423,45 +437,63 @@ impl Brush<'_> {
     }
     fn text(&mut self, beat: &Beat, t: f64, scale: usize) {
         let r = self.rect;
-        for (i, c) in beat.text.chars().enumerate() {
-            let Some(letter) = self.motion.letter(i, c) else {
-                continue;
+        let mut chars = beat.text.chars().enumerate();
+        let mut first = 0;
+        for &(end, onset, release) in &beat.spans {
+            if t < onset && beat.weight != Weight::Hero {
+                break;
+            }
+            if first != 0 {
+                chars.next(); // separator between words
+                first += 1;
+            }
+            let preferred = match self.motion.options.style {
+                Style::Calm => 0.32,
+                Style::Cinematic => 0.25,
+                Style::Wild => 0.17,
             };
-            let active = beat.current(i, t);
-            let ink = if active {
-                self.colors.0
-            } else if beat.weight == Weight::Hero {
+            let duration = ((release - onset) as f32 * 0.78).clamp(0.095, preferred);
+            let motion = Motion {
+                width: end - first,
+                age: t - onset,
+                duration,
+                ..self.motion
+            };
+            let base = if beat.weight == Weight::Hero {
                 self.colors.1
             } else if beat.weight == Weight::Whisper {
                 [160, 189, 218, 255]
-            } else if t >= beat.end {
-                [176, 196, 225, 255]
             } else {
                 [212, 229, 249, 255]
             };
-            let power = self.gain * letter.power;
-            let ink = moves::light(ink, power);
-            // Leave room for both ascenders and descenders during the hold.
-            let offset = if self.motion.age >= 0. && self.motion.fade == 0. {
-                (letter.y * 0.55 - 0.09).clamp(-0.1 * scale as f32, 0.)
-            } else {
-                letter.y.clamp(-1., 1.)
-            };
-            let whole = offset.round();
-            let fine = ((offset - whole) * 14.).round() as i32;
-            for dy in 0..scale {
-                for dx in 0..scale {
-                    let quadrant = if scale == 2 { 4 + dx + dy * 2 } else { 0 };
-                    let flags = quadrant as u8 | (((fine + 8) as u8) << 4);
-                    self.write(
-                        (r.x + (i * scale) % r.width + dx) as i32,
-                        (r.y + (i * scale) / r.width + dy) as i32 + whole as i32,
-                        letter.glyph,
-                        ink,
-                        flags,
-                    );
+            let emphasis = 1. - moves::ease(((t - release) / 0.20) as f32);
+            let ink = moves::blend(base, self.colors.0, emphasis);
+            let past = moves::ease(((t - beat.end) / 0.3) as f32);
+            let ink = moves::blend(ink, [176, 196, 225, 255], past * 0.65);
+            for (i, c) in chars.by_ref().take(motion.width) {
+                let Some(letter) = motion.letter(i - first, c) else {
+                    continue;
+                };
+                let color = faded(ink, self.gain * letter.power);
+                // Four bits encode a continuous upward drift of up to 14/64
+                // of a row. The shader interpolates adjacent source pixels.
+                let lift = (-letter.y * 64.)
+                    .round()
+                    .clamp(0., if scale == 2 { 14. } else { 8. }) as u8;
+                for dy in 0..scale {
+                    for dx in 0..scale {
+                        let quadrant = if scale == 2 { 4 + dx + dy * 2 } else { 0 };
+                        self.write(
+                            (r.x + (i * scale) % r.width + dx) as i32,
+                            (r.y + (i * scale) / r.width + dy) as i32,
+                            letter.glyph,
+                            color,
+                            quadrant as u8 | (lift << 4),
+                        );
+                    }
                 }
             }
+            first = end;
         }
     }
     fn poster(&mut self, beat: &Beat, face: Face, t: f64) {
@@ -475,9 +507,18 @@ impl Brush<'_> {
         let age = self.motion.age;
         let options = self.motion.options;
         let slam = options.entrance(self.motion.enter) == Enter::Slam;
-        let zoom = if slam { moves::slam_scale(age) } else { 1. };
-        let flash = if slam { options.flash(age) } else { 1. };
-        let power = self.gain * flash * if beat.current(0, t) { 1. } else { 0.90 };
+        let zoom = if slam && options.style == Style::Wild {
+            moves::slam_scale(age)
+        } else {
+            1.
+        };
+        let flash = if slam && options.style == Style::Wild {
+            options.flash(age)
+        } else {
+            1.
+        };
+        let release = beat.spans[0].2;
+        let power = self.gain * flash * (1. - 0.10 * moves::ease(((t - release) / 0.25) as f32));
         let w = (r.width as f64 * zoom).round() as usize;
         let h = (r.height as f64 * zoom).round() as usize;
         let left = r.x as i32 - (w - r.width) as i32 / 2;
@@ -506,6 +547,15 @@ impl Brush<'_> {
                 let u = x as f32 / w as f32;
                 let ink = moves::blend(self.colors.0, self.colors.1, u * 0.82 + v * 0.18);
                 let mut ink = moves::blend(ink, [244, 255, 255, 255], (0.32 - v).max(0.));
+                if slam && options.style == Style::Cinematic && age < 0.60 {
+                    let band = (age as f32 * 2.7 - u - v * 0.16 + 0.20).abs();
+                    let strength = if options.reduce_flashing { 0.14 } else { 0.26 };
+                    ink = moves::blend(
+                        ink,
+                        [237, 255, 255, 255],
+                        strength * moves::ease(1. - band / 0.36),
+                    );
+                }
                 if mult == 2 && y % 2 == 1 {
                     ink = moves::light(ink, 0.94);
                 }
@@ -517,13 +567,7 @@ impl Brush<'_> {
                 if yy < r.y as i32 - 1 || yy > bottom(r) as i32 {
                     continue;
                 }
-                self.write(
-                    xx,
-                    yy,
-                    letter.glyph,
-                    moves::light(ink, power * letter.power),
-                    0,
-                );
+                self.write(xx, yy, letter.glyph, faded(ink, power * letter.power), 0);
             }
         }
     }
@@ -557,6 +601,36 @@ mod tests {
             reduce_flashing: true,
         }
     }
+    #[test]
+    fn phrases_reveal_one_word_at_a_time_and_ease_in() {
+        let p = demo();
+        let score = p.score(Style::Cinematic);
+        let mut stage = Stage::default();
+        let mut layer = Grid::new(150, 45).lyrics;
+        stage.layout(&layer, score, &[], 1);
+        let r = stage.layouts[0].as_ref().unwrap().pieces[0].rect;
+        let mut sample = |time, ch| {
+            layer.cells.fill(Cell::default());
+            stage.draw(&mut layer, score, time, &[], options(score.style), &[]);
+            layer.cells[r.y * layer.cols + r.x + ch * r.height]
+        };
+        // The second word starts at 1.14 s, even though both share a chunk.
+        assert_eq!(sample(1.10, 5).glyph, 0, "second word arrived too early");
+        let brightness = [0.70, 0.75, 0.80, 0.85, 0.95].map(|t| {
+            let fg = sample(t, 0).fg;
+            u16::from(fg[1]) * u16::from(fg[3]) / 255
+        });
+        assert!(
+            brightness.windows(2).all(|w| w[0] <= w[1]),
+            "{brightness:?}"
+        );
+        assert!(
+            brightness[1] > 0 && brightness[1] < brightness[2] && brightness[2] < brightness[4],
+            "{brightness:?}"
+        );
+        assert!(sample(1.31, 5).fg[1] > 190);
+    }
+
     #[test]
     fn whole_song_respects_order_margins_and_dock() {
         let program = demo();

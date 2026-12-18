@@ -74,6 +74,16 @@ fn query(track: &TrackInfo) -> Option<Query> {
     })
 }
 
+// Playback metadata may gain a "Topic" suffix or a video title prefix.
+// Keep the adjustment attached to the same recording as the lyric sheet.
+pub(crate) fn recording_key(track: &TrackInfo) -> Option<String> {
+    let key = lrclib::key(&query(track)?);
+    key.split('|')
+        .take(2)
+        .all(|part| !part.is_empty())
+        .then_some(key)
+}
+
 async fn load(
     track: &TrackInfo,
     cache: Option<&cache::Cache>,
