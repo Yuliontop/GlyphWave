@@ -1,6 +1,6 @@
 use super::{
     accents::{Accent, stutter_count},
-    lrc::{Line, Lyrics},
+    lrc::{Line, Lyrics, Word},
     moves::{Options, blend, ease},
 };
 use crate::{
@@ -13,6 +13,32 @@ use crate::{
 
 const PAPER: Color = [7, 12, 25, 255];
 const WHITE: Color = [235, 246, 255, 255];
+const WAITING: Color = [141, 162, 190, 255];
+
+// Use the parser's syllable-weighted intervals between real timestamps.
+// A stamped word responds promptly. Estimated words take most of their
+// interval to brighten, finishing just ahead of the next line.
+fn light_progress(w: &Word, last: bool, t: f64) -> f32 {
+    let span = (w.end - w.start).max(f64::EPSILON);
+    let fade = if w.timed {
+        (span * 0.65).min(0.18)
+    } else if last {
+        span - (span * 0.24).min(0.18)
+    } else {
+        span * 0.78
+    };
+    ((t - w.start) / fade).clamp(0., 1.) as f32
+}
+
+// Overlap the fades across the word so the light moves continuously
+// without hiding letters or shifting a wrapped word's second row.
+fn letter_light(progress: f32, i: usize, letters: usize, reduce_motion: bool) -> f32 {
+    if progress == 0. || progress == 1. || reduce_motion || letters <= 1 {
+        return ease(progress);
+    }
+    let position = i as f32 / (letters - 1) as f32;
+    ease((progress - 0.4 * position) / 0.6)
+}
 
 struct Row {
     x: usize,
@@ -213,28 +239,27 @@ impl Carousel {
                     ease(((center - 3.).min(rows as f32 - 3. - center)) / (visible * 0.17).max(1.));
                 let dim = blend([144, 162, 191, 255], [55, 67, 96, 255], distance);
                 let w = &line.words[r.word];
-                let active_ink = if b.timed && l.synced {
-                    let sung = ease(((t - w.start) / 0.10) as f32);
-                    let tail = ease(((t - w.end) / 0.18) as f32);
-                    blend([154, 177, 203, 255], blend(accent, WHITE, tail), sung)
+                let progress = if l.synced {
+                    light_progress(w, r.word + 1 == line.words.len(), t)
+                } else {
+                    1.
+                };
+                let lit = if l.synced {
+                    let tail = ease(((t - w.end) / 0.26) as f32);
+                    blend(accent, WHITE, tail)
                 } else {
                     WHITE
                 };
-                let ink = blend(PAPER, blend(dim, active_ink, focus), edge);
-                // A partially stamped line uses the line cue for every effect.
-                let (start, end) = if b.timed {
-                    (w.start, w.end)
-                } else {
-                    (line.start, line.end)
-                };
+                let shade = |color| blend(PAPER, blend(dim, color, focus), edge);
+                let (waiting, lit) = (shade(WAITING), shade(lit));
                 let effect = if l.synced {
                     Accent::at(
                         options,
                         emphasis.get(idx).copied().flatten() == Some(r.word),
                         r.repeats,
                         b.timed,
-                        t - start,
-                        end - start,
+                        t - w.start,
+                        w.end - w.start,
                     )
                 } else {
                     Accent::Plain
@@ -256,9 +281,16 @@ impl Carousel {
                     );
                 }
                 for (j, c) in w.text.chars().skip(r.start).take(r.len).enumerate() {
-                    if let Some((color, fx)) =
-                        effect.letter(r.start + j, r.letters, ink, focus * edge)
-                    {
+                    let i = r.start + j;
+                    let light = letter_light(progress, i, r.letters, options.reduce_motion);
+                    let ink = blend(waiting, lit, light);
+                    // A stutter is brief even on a long estimated word. Keep
+                    // the split visible while the base ink brightens.
+                    let strength = match effect {
+                        Accent::Emphasis { .. } => focus * edge * light,
+                        _ => focus * edge,
+                    };
+                    if let Some((color, fx)) = effect.letter(i, r.letters, ink, strength) {
                         pen.put(x, super::display(c), color, true, fx);
                     } else {
                         // Reserve the same space in the preview and on the active
@@ -332,20 +364,58 @@ mod tests {
         c.draw(&mut layer, l, t, options(), &[], &[]);
         layer
     }
+    fn color(layer: &GridLayer, ch: char) -> Color {
+        layer
+            .cells
+            .iter()
+            .find(|c| c.glyph == large_glyph(ch))
+            .unwrap()
+            .fg
+    }
     #[test]
-    fn line_only_and_partial_timestamps_never_invent_word_cues() {
-        for text in ["[00:00]one two three", "[00:00]<00:00>one two <00:03>three"] {
+    fn line_light_moves_from_word_to_word_and_finishes_before_next_cue() {
+        let l = sheet("[01:02]a b c d e f g\n[01:09]next");
+        let mut c = Carousel::default();
+        let words = &l.lines[0].words;
+        let accent = [102, 250, 212, 255];
+        for (i, w) in words.iter().enumerate() {
+            let mid = w.start + (w.end - w.start) * 0.4;
+            let sample = frame(&mut c, &l, mid);
+            let current = color(&sample, w.text.chars().next().unwrap());
+            assert!(current[1] > WAITING[1] && current[1] < accent[1]);
+            if i > 0 {
+                assert_eq!(color(&sample, (b'a' + i as u8 - 1) as char), WHITE);
+            }
+            if i + 1 < words.len() {
+                assert_eq!(color(&sample, (b'a' + i as u8 + 1) as char), WAITING);
+            }
+        }
+        let last = frame(&mut c, &l, 68.90);
+        assert_eq!(color(&last, 'g'), accent);
+        assert_ne!(color(&frame(&mut c, &l, 68.50), 'g'), accent);
+        assert_ne!(last.cells, frame(&mut c, &l, 69.4).cells);
+        assert_eq!(last.cells, frame(&mut c, &l, 68.90).cells);
+    }
+    #[test]
+    fn mixed_timing_honors_anchors_and_sweeps_across_letters() {
+        let l = sheet("[00:00]find a <00:03>way<00:04>");
+        let mut c = Carousel::default();
+        let before = frame(&mut c, &l, 2.99);
+        assert_eq!(color(&before, 'w'), WAITING);
+        assert_eq!(color(&before, 'f'), WHITE);
+        let during = frame(&mut c, &l, 3.09);
+        assert!(color(&during, 'w')[1] > color(&during, 'y')[1]);
+        assert_eq!(color(&frame(&mut c, &l, 3.2), 'y'), [102, 250, 212, 255]);
+        assert_eq!(letter_light(0.5, 0, 3, true), letter_light(0.5, 2, 3, true));
+    }
+    #[test]
+    fn short_or_single_word_lines_reach_full_light_inside_their_interval() {
+        for text in ["[00:00]hold\n[00:07]next", "[00:00]go now\n[00:00.25]next"] {
             let l = sheet(text);
-            let mut c = Carousel::default();
-            let a = frame(&mut c, &l, 0.75);
-            let b = frame(&mut c, &l, 3.45);
-            assert_eq!(a.cells, b.cells);
-            let word_cells = a
-                .cells
-                .iter()
-                .filter(|p| p.flags & 64 != 0)
-                .collect::<Vec<_>>();
-            assert!(!word_cells.is_empty() && word_cells.iter().all(|p| p.fg == WHITE));
+            let w = l.lines[0].words.last().unwrap();
+            assert_eq!(light_progress(w, true, w.start), 0.);
+            assert!(light_progress(w, true, (w.end + w.start) * 0.5) < 1.);
+            assert_eq!(light_progress(w, true, w.end - 0.01), 1.);
         }
     }
     #[test]
@@ -360,16 +430,9 @@ mod tests {
                 .zip(&b.cells)
                 .all(|(a, b)| a.glyph == b.glyph)
         );
-        let colors = |g: &GridLayer, ch| {
-            g.cells
-                .iter()
-                .find(|c| c.glyph == large_glyph(ch))
-                .unwrap()
-                .fg
-        };
-        assert_eq!(colors(&a, 'o'), colors(&b, 't'));
-        assert_ne!(colors(&a, 't'), colors(&b, 't'));
-        assert_eq!(colors(&b, 'o'), WHITE);
+        assert_eq!(color(&a, 'o'), color(&b, 't'));
+        assert_ne!(color(&a, 't'), color(&b, 't'));
+        assert_eq!(color(&b, 'o'), WHITE);
     }
     #[test]
     fn carousel_eases_on_song_clock_and_rebuilds_after_seek_and_resize() {
@@ -453,13 +516,37 @@ mod tests {
         assert_eq!(typing.cells, render(7.1, Style::Cinematic, false).cells);
     }
     #[test]
+    fn estimated_stutter_starts_with_its_word_even_during_a_long_fade() {
+        let l = sheet("[00:00]and Y-y-you\n[00:07]next");
+        let mut c = Carousel::default();
+        let opts = Options {
+            style: Style::Wild,
+            ..options()
+        };
+        let mut split = |t| {
+            let mut layer = Grid::new(112, 42).lyrics;
+            c.draw(&mut layer, &l, t, opts, &[], &[]);
+            layer
+                .cells
+                .iter()
+                .any(|c| c.glyph == large_glyph('u') && c.bg[3] < 127)
+        };
+        let start = l.lines[0].words[1].start;
+        assert!(!split(start - 0.01));
+        assert!(split(start + 0.3));
+        assert!(!split(start + 1.));
+    }
+    #[test]
     fn line_cues_only_enlarge_the_emphasized_word() {
         for text in ["[00:00]Feel the beat", "[00:00]Feel the <00:03>beat"] {
             let l = sheet(text);
             let mut c = Carousel::default();
             let mut layer = Grid::new(112, 42).lyrics;
             c.draw(&mut layer, &l, 0.35, options(), &[], &[Some(2)]);
-            let plain = frame(&mut c, &l, 0.35);
+            assert_eq!(color(&layer, 'b'), WAITING);
+            let t = l.lines[0].words[2].end - 0.25;
+            c.draw(&mut layer, &l, t, options(), &[], &[Some(2)]);
+            let plain = frame(&mut c, &l, t);
             assert!(
                 layer
                     .cells

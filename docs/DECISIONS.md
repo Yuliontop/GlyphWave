@@ -74,3 +74,9 @@
 - Reserve every letter position during wrapping. For complete word timing, reveal accented words lasting at least 340 ms during the first 40% of their cue, up to 460 ms. Keep short words and line-timed lyrics fully readable. Use the playback clock so pausing, seeking and looping reproduce the effect.
 - Store a local size or color split value in an unused byte of the opaque carousel glyph. Sample within that glyph in the existing shader. Keep the visualizer unchanged until Phase 7.
 - Reduce motion bypasses both treatments. Reduce flashing uses a single smooth split instead of repeated pulses.
+
+## Phase 6 revision · Progressive word highlighting
+
+- Extend the reading highlight to line-timed lyrics in all three styles. Use the existing syllable-weighted intervals between timestamp anchors. Keep words legible and give the final estimated word up to 180 ms at full brightness before the line ends.
+- Overlap letter fades within each word, then ease the accent to white as the next word lights up. Use a single fade for each word with reduced motion. Keep true word timestamps and the existing eight-second line cap for long gaps.
+- Align size accents and written stutters with the highlighted word. Keep the decorative type-on effect exclusive to fully timestamped lines. Manual reading remains independent of playback.

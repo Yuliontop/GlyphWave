@@ -6,7 +6,7 @@
 
 | Timing supplied by the source | Stage behavior |
 | --- | --- |
-| Line timestamps | The entire line lights up together. |
+| Line timestamps | The full line stays readable as a soft highlight passes over each word. Timing is estimated from syllables. |
 | Every word timestamped | The highlight follows the sung word. Cinematic and Wild can reveal one emphasized word in place. |
 | No timing, or a longer video with a different running time | Scroll manually with the mouse wheel or **↑** and **↓**. The dock says **unsynced**. |
 
@@ -18,9 +18,11 @@ Press **C** to cycle styles during playback. In the silent demo, press **N** on 
 - **Cinematic** gently enlarges selected words. When there is enough time and the line has complete word timing, faint dots give way to letters at the word cue.
 - **Wild** emphasizes more words and briefly splits the colors of a written stutter like “Y-y-you”. Other words keep their positions.
 
-With line timing alone, size and stutter effects start with the line. Manual lyrics stay plain. **M** switches off animated scrolling and text effects. **R** toggles reduced flashing. It defaults to one soft color split per stutter.
+Size and stutter effects follow each word’s cue. Manual lyrics stay plain. **M** switches off animated scrolling and decorative effects, and fades each word as a unit. **R** toggles reduced flashing. It defaults to one soft color split per stutter.
 
 ## Timing
+
+[Watch the seven-second example](../../Glyphwave-word-light.mp4) or seek to **1:02** in *Night Signal*. The last word reaches full brightness just before **1:09**. Explicit timestamps anchor the transitions wherever they appear. Between those points, the light moves at an estimated pace and may differ from the singer’s phrasing.
 
 **F2** opens the timing view. Use **[** to delay lyrics or **]** to advance them by 100 ms. Hold **Shift** for 500 ms steps.
 
@@ -32,6 +34,6 @@ LRCLIB is the first source. Enable or disable the experimental NetEase fallback 
 
 ## Checks
 
-The text styles build passed formatting, strict Clippy and 68 automated tests. Two live provider tests were skipped. The silent demo averaged 239.99 FPS at 1080p with a 240 FPS cap and VSync off on this RTX 4090 desktop. It used about 1.89 ms of process CPU time per frame and 75.25 MB of idle working set.
+The progressive highlighting build passed formatting, strict Clippy and 71 automated tests. Two live provider tests were skipped. The silent demo averaged 239.98 FPS at 1080p with a 240 FPS cap and VSync off on this RTX 4090 desktop. It used about 2.10 ms of process CPU time per frame and 78.07 MB of idle working set.
 
 ![Portrait layout with wrapped lines](carousel-portrait.png)
