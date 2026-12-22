@@ -46,3 +46,12 @@ The Windows release was exercised with silent mock playback and isolated setting
 With the same 1080p Wild album art workload used in Phase 10, a 5.11 second sample used 1,484 ms of process CPU time. At approximately 237 frames per second this is about 1.23 ms of CPU time per frame. Idle working set was 81.5 MB with playback paused and focus lost. Measurements include scheduling noise. The headless carousel test compares every matching frame at 30 and 240 FPS over 60 seconds of mock lyrics.
 
 On Linux, unpack the tarball and launch `./glyphwave --mock` from its directory. On a Mac, build the app bundle using the README and launch from Finder. Check icons, fonts, native file dialogs, first launch and the playback matrix above.
+
+## 1.0.1 regression checks
+
+Run `cargo test --locked --all-features qa_regression` on Windows. The original eight audit cases are in the source tree. The pin case now checks the separate selection channel, and the settings case passes the pre-edit snapshots to the merge operation. Two additional tests cover stale controls behind a source change and a burst of saves while the profile is locked. The original external patch was for 1.0.0 and should not be reapplied.
+
+- Windows x64 passed 98 default tests and 102 with Spotify enabled. Both runs skipped the same two live provider tests. All ten focused checks passed. The temporary HTTP server uses loopback only.
+- The extracted standard ZIP launched with silent, offline playback and a private profile. A demo animation stayed on the first frame with Reduce flashing enabled. The image was saved, archived, restored, archived again and permanently removed from that gallery. Playback and seeking were exercised with the embedded track.
+- Linux x64 and Apple Silicon macOS passed all-feature cross-target Clippy checks. Live account and native device checks remain manual. On macOS test a player that ignores a seek and confirm the timeline returns to the last confirmed playback position. On Spotify test a control during a delayed poll. Check cover recovery after a network drop on Linux and Spotify.
+- To check provider recovery, start an uncached song with LRCLIB first and NetEase enabled while disconnected. Check the retry message, reconnect without skipping, and verify that the current song is retried. Explicit offline mode must generate no requests. The 1.0.1 cache identity distinguishes recording versions, so older lyric cache entries may require a fresh lookup.

@@ -18,11 +18,7 @@ impl Drop for Apartment {
     }
 }
 
-pub async fn run(
-    tx: watch::Sender<Feed>,
-    rx: mpsc::Receiver<Request>,
-    source: String,
-) -> Result<()> {
+pub async fn run(tx: watch::Sender<Feed>, rx: Inbox, source: String) -> Result<()> {
     // This thread is owned by the media worker and has no prior COM apartment.
     unsafe { RoInitialize(RO_INIT_MULTITHREADED)? };
     let _apartment = Apartment;
@@ -141,7 +137,12 @@ impl Published {
         {
             return;
         }
-        if self.track.title != last.track.title || self.track.artist != last.track.artist {
+        let artist_changed = self.track.artist != last.track.artist;
+        let enriched = artist_changed
+            && last.track.artist.is_empty()
+            && !self.track.title.is_empty()
+            && self.track.title == last.track.title;
+        if self.track.title != last.track.title || (artist_changed && !enriched) {
             // New metadata can arrive while the previous timeline is still cached.
             self.state.position = 0.;
             self.predicting = true;
@@ -570,5 +571,23 @@ fn real_start_and_track_change_override_previous_seek() {
         now.resolve_timeline(Some(&last), 0., 0., true);
 
         assert_eq!(now.state.position, 0.);
+    }
+}
+
+#[cfg(test)]
+mod qa_regression {
+    use super::*;
+    #[test]
+    fn qa_metadata_correction() {
+        let mut last = sample();
+        last.state.position = 87.;
+        last.raw = 870_000_000;
+        let mut now = sample();
+        now.state.position = 87.;
+        now.raw = last.raw;
+        now.track.artist = "Studio".into();
+        now.resolve_timeline(Some(&last), 0., 180., true);
+        println!("late artist at 87 seconds -> {}", now.state.position);
+        assert_eq!(now.state.position, 87.);
     }
 }

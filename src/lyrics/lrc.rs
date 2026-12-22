@@ -196,10 +196,16 @@ pub fn parse(input: &str, duration: f64, source: Source) -> Option<Lyrics> {
     }
     events.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut lines = Vec::new();
-    for (i, &(t, text, delta)) in events.iter().enumerate() {
+    let mut i = 0;
+    while i < events.len() {
+        let first = i;
+        let t = events[i].0;
+        while i < events.len() && events[i].0 == t {
+            i += 1;
+        }
         let start = (t + offset).max(0.);
         let mut end = events
-            .get(i + 1)
+            .get(i)
             .map_or(start + 8., |next| next.0 + offset)
             .min(start + 8.);
         if duration > 0. {
@@ -208,7 +214,14 @@ pub fn parse(input: &str, duration: f64, source: Source) -> Option<Lyrics> {
         if end <= start {
             continue;
         }
-        let words = words(text, start, end, offset + delta);
+        // Duets and bilingual files may share a cue. Keep distinct voices
+        // together and apply enhanced word timestamps relative to each voice.
+        let mut seen = std::collections::HashSet::new();
+        let words: Vec<_> = events[first..i]
+            .iter()
+            .filter(|(_, text, _)| !text.is_empty() && seen.insert(*text))
+            .flat_map(|&(_, text, delta)| words(text, start, end, offset + delta))
+            .collect();
         if !words.is_empty() {
             lines.push(Line {
                 start,
@@ -317,5 +330,27 @@ mod tests {
         for bad in ["[01:99]bad", "[xx:NaN]bad", "[00:01.0]♪", "not lrc", ""] {
             assert!(parse(bad, 180., Source::Lrclib).is_none());
         }
+    }
+}
+
+#[cfg(test)]
+mod qa_regression {
+    use super::*;
+    #[test]
+    fn qa_duet() {
+        let parsed = parse(
+            "[00:03]first\n[00:03]second\n[00:05]last",
+            10.,
+            Source::Embedded,
+        )
+        .unwrap();
+        println!("duet lines={}", parsed.lines.len());
+        let words: Vec<_> = parsed
+            .lines
+            .iter()
+            .flat_map(|line| &line.words)
+            .map(|word| word.text.as_str())
+            .collect();
+        assert_eq!(words, ["first", "second", "last"]);
     }
 }

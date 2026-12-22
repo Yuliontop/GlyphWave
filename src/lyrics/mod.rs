@@ -27,6 +27,9 @@ enum Payload {
     Instrumental,
 }
 trait LyricsProvider {
+    fn incomplete(&self) -> bool {
+        false
+    }
     async fn fetch(&mut self, q: &Query) -> Result<Option<Payload>>;
 }
 use crate::{
@@ -43,6 +46,7 @@ enum View {
     Loading,
     Ready(Lyrics),
     Missing,
+    Unavailable,
     Instrumental,
 }
 impl View {
@@ -105,11 +109,7 @@ fn query(track: &TrackInfo) -> Option<Query> {
 // Playback metadata may gain a "Topic" suffix or a video title prefix.
 // Keep the adjustment attached to the same recording as the lyric sheet.
 pub(crate) fn recording_key(track: &TrackInfo) -> Option<String> {
-    let key = lrclib::key(&query(track)?);
-    key.split('|')
-        .take(2)
-        .all(|part| !part.is_empty())
-        .then_some(key)
+    Some(lrclib::key(&query(track)?))
 }
 
 async fn lookup(
@@ -125,10 +125,11 @@ async fn lookup(
         let Some(api) = api else { return View::Missing };
         let Ok(payload) = api.fetch(q).await else {
             tracing::warn!(secondary, "Lyrics service unavailable");
-            return View::Missing;
+            return View::Unavailable;
         };
         let view = View::from_payload(payload.as_ref(), q.duration);
-        if let Some(cache) = cache
+        if !api.incomplete()
+            && let Some(cache) = cache
             && let Err(error) = cache.put(key, payload)
         {
             tracing::warn!(%error,"Cannot cache lyrics");
@@ -192,24 +193,37 @@ async fn resolve(
     };
     let key = lrclib::key(&q);
     let mut best = View::Missing;
+    let mut unavailable = false;
     let mut api = api;
     let mut backup = backup;
     for secondary in [sources.netease_first, !sources.netease_first] {
         let view = if secondary && sources.netease {
-            lookup(&q, format!("netease|{key}"), cache, backup.take(), true).await
+            lookup(
+                &q,
+                format!("netease|{key}"),
+                cache,
+                if unavailable { None } else { backup.take() },
+                true,
+            )
+            .await
         } else if !secondary && sources.lrclib {
             lookup(&q, key.clone(), cache, api.take(), false).await
         } else {
             continue;
         };
         match view {
+            View::Unavailable => unavailable = true,
             View::Ready(ref l) if l.synced => return view,
             View::Instrumental if matches!(best, View::Missing) => return view,
             View::Ready(_) if matches!(best, View::Missing) => best = view,
             _ => {}
         }
     }
-    best
+    if unavailable && matches!(best, View::Missing) {
+        View::Unavailable
+    } else {
+        best
+    }
 }
 type Job = (u64, Option<TrackInfo>, Sources);
 struct Answer {
@@ -271,8 +285,17 @@ async fn worker(
     } else {
         lrclib::Lrclib::new().ok()
     };
+    let mut previous = None;
+    let mut delay = 5;
     while rx.changed().await.is_ok() {
         let (generation, track, requested) = rx.borrow_and_update().clone();
+        if previous != Some(generation) {
+            delay = 5;
+            previous = Some(generation);
+        }
+        if !offline && api.is_none() {
+            api = lrclib::Lrclib::new().ok();
+        }
         if requested.netease && !offline && backup.is_none() {
             backup = netease::Netease::new().ok()
         }
@@ -287,6 +310,8 @@ async fn worker(
             }
             view=async {
                 if !offline {tokio::time::sleep(Duration::from_millis(250)).await;}
+                if !offline && ((requested.lrclib && api.is_none() && !requested.netease_first) ||
+                    (requested.netease && backup.is_none() && !requested.lrclib)) {return View::Unavailable}
                 resolve(&track,cache.as_ref(),api.as_mut(),backup.as_mut(),requested).await
             }=>{
                 if let View::Ready(l)=&view{
@@ -299,7 +324,15 @@ async fn worker(
                     View::Instrumental | View::Missing if !track.title.trim().is_empty()=>Some(choreo::title(&track.title,&track.artist)),
                     _=>None,
                 }.map(Arc::new);
+                let retry=!offline && matches!(view,View::Unavailable);
                 if tx.send(Answer{id:generation,view:Arc::new(view),extra,program}).is_err(){break;}
+                if retry {
+                    tokio::select! {
+                        changed=rx.changed()=>if changed.is_err(){break},
+                        _=tokio::time::sleep(Duration::from_secs(delay))=>delay=(delay*2).min(120),
+                    }
+                    rx.mark_changed();
+                }
             }
         }
     }
@@ -419,6 +452,7 @@ impl Viewer {
             }
             View::Ready(lyrics) if !lyrics.synced => "unsynced  ↑ ↓",
             View::Instrumental => "instrumental",
+            View::Unavailable => "Lyrics unavailable · retrying",
             _ => "",
         }
     }
@@ -717,7 +751,7 @@ mod tests {
         };
         assert!(matches!(
             load(&track, Some(&cache), Some(&mut api), None::<&mut Fake>).await,
-            View::Missing
+            View::Unavailable
         ));
         api.offline = false;
         assert!(matches!(
@@ -741,7 +775,7 @@ mod tests {
             "Studio – Signal (Official Music Video)",
         ] {
             t.title = title.into();
-            assert_eq!(recording_key(&t).unwrap(), "studio|signal|180");
+            assert_eq!(recording_key(&t).unwrap(), "v2|studio|signal|180");
         }
         t.title = "Another - Signal".into();
         assert_eq!(query(&t).unwrap().title, "Another - Signal");
@@ -791,5 +825,45 @@ mod tests {
             View::from_payload(Some(&Payload::Instrumental), 120.),
             View::Instrumental
         ));
+    }
+}
+
+#[cfg(test)]
+mod qa_regression {
+    use super::*;
+    #[tokio::test]
+    async fn qa_outage_fallback() {
+        struct Stub {
+            calls: u8,
+        }
+        impl LyricsProvider for Stub {
+            async fn fetch(&mut self, _: &Query) -> Result<Option<Payload>> {
+                self.calls += 1;
+                if self.calls == 1 {
+                    anyhow::bail!("temporary outage")
+                }
+                Ok(None)
+            }
+        }
+        let mut api = Stub { calls: 0 };
+        let mut secondary = Stub { calls: 1 };
+        let track = TrackInfo {
+            source: "test".into(),
+            title: "Signal".into(),
+            artist: "Studio".into(),
+            album: String::new(),
+            duration: 180.,
+            embedded_lrc: None,
+        };
+        let _ = load(&track, None, Some(&mut api), Some(&mut secondary)).await;
+        println!(
+            "secondary calls after primary transport error={}",
+            secondary.calls - 1
+        );
+        assert_eq!(secondary.calls, 1);
+        // Once the provider recovers and explicitly returns no result,
+        // the same track may use the enabled fallback.
+        let _ = load(&track, None, Some(&mut api), Some(&mut secondary)).await;
+        assert_eq!(secondary.calls, 2);
     }
 }

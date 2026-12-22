@@ -50,7 +50,8 @@ impl Cache {
         } else {
             DAY
         };
-        if epoch().saturating_sub(entry.stored) >= ttl {
+        let now = epoch();
+        if entry.stored > now.saturating_add(300) || now.saturating_sub(entry.stored) >= ttl {
             let _ = fs::remove_file(path);
             return None;
         }
@@ -126,6 +127,16 @@ fn ttl_corruption_and_lru() {
             assert_eq!(result.unwrap().is_some(), hit);
         }
     }
+    cache
+        .write(
+            Entry {
+                stored: epoch() + DAY,
+                ..entry("future", 0, false)
+            },
+            LIMIT,
+        )
+        .unwrap();
+    assert!(cache.read("future").is_none());
     let old = cache.path("a");
     fs::OpenOptions::new()
         .write(true)

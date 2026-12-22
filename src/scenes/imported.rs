@@ -65,8 +65,8 @@ struct Film {
     ends: Vec<u64>,
 }
 impl Film {
-    fn frame(&self, ms: u64, freeze: bool) -> &[Tile] {
-        let time = if freeze {
+    fn frame(&self, ms: u64, reduced_motion: bool, reduced_flashing: bool) -> &[Tile] {
+        let time = if reduced_motion || reduced_flashing {
             0
         } else {
             ms % self.ends.last().unwrap()
@@ -77,12 +77,13 @@ impl Film {
 enum Job {
     Render(u64, Key, Input),
     Save(Entry, bool),
-    Remove(String),
+    Relocate(String, bool),
+    Purge(String),
     Clear,
 }
 pub enum Event {
     Saved(Entry),
-    Removed(String),
+    Moved(String, Option<String>),
     Failed(String),
 }
 enum Reply {
@@ -135,9 +136,15 @@ impl Worker {
                 src.save(&entry, new)?;
                 Ok(Event::Saved(entry))
             }
-            Job::Remove(id) => {
-                source::remove(&id)?;
-                Ok(Event::Removed(id))
+            Job::Relocate(id, archive) => {
+                let new_id = source::relocate(&id, archive)?;
+                self.cached = None;
+                Ok(Event::Moved(id, Some(new_id)))
+            }
+            Job::Purge(id) => {
+                source::purge(&id)?;
+                self.cached = None;
+                Ok(Event::Moved(id, None))
             }
             _ => unreachable!(),
         }
@@ -244,8 +251,11 @@ impl Player {
     pub fn save(&self, entry: Entry, new: bool) {
         let _ = self.tx.send(Job::Save(entry, new));
     }
-    pub fn remove(&self, id: String) {
-        let _ = self.tx.send(Job::Remove(id));
+    pub fn relocate(&self, id: String, archive: bool) {
+        let _ = self.tx.send(Job::Relocate(id, archive));
+    }
+    pub fn purge(&self, id: String) {
+        let _ = self.tx.send(Job::Purge(id));
     }
     pub fn draw(
         &mut self,
@@ -289,7 +299,11 @@ impl Player {
             self.key = Some(key);
         }
         let Some(film) = &self.film else { return false };
-        let frame = film.frame(((ctx.t - self.start) * 1000.) as u64, ctx.reduce_motion);
+        let frame = film.frame(
+            ((ctx.t - self.start) * 1000.) as u64,
+            ctx.reduce_motion,
+            ctx.reduce_flashing,
+        );
         let power = match ctx.style {
             Style::Calm => 0.32,
             Style::Cinematic => 0.78,
@@ -458,8 +472,14 @@ fn timed_frames_freeze_and_loop() {
         frames: vec![vec![Tile::default()], vec![Tile::default(); 2]],
         ends: vec![40, 210],
     };
-    assert_eq!(f.frame(39, false).len(), 1);
-    assert_eq!(f.frame(40, false).len(), 2);
-    assert_eq!(f.frame(209, true).len(), 1);
-    assert_eq!(f.frame(210, false).len(), 1);
+    assert_eq!(f.frame(39, false, false).len(), 1);
+    assert_eq!(f.frame(40, false, false).len(), 2);
+    for fps in [30, 240] {
+        for tick in 0..fps * 2 {
+            for (motion, flashing) in [(true, false), (false, true), (true, true)] {
+                assert_eq!(f.frame(tick * 1000 / fps, motion, flashing).len(), 1);
+            }
+        }
+    }
+    assert_eq!(f.frame(210, false, false).len(), 1);
 }

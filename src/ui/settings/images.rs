@@ -165,6 +165,8 @@ enum Hit {
 pub struct Studio {
     pub player: Player,
     entries: Vec<Entry>,
+    archived: Vec<Entry>,
+    archive: bool,
     page: Page,
     picker: Option<mpsc::Receiver<Option<PathBuf>>>,
     draft: Option<(Entry, Input)>,
@@ -180,7 +182,8 @@ pub struct Studio {
 impl Studio {
     pub fn new() -> Self {
         Self {
-            entries: catalog(),
+            entries: catalog(false),
+            archived: catalog(true),
             ..Self::default()
         }
     }
@@ -196,6 +199,9 @@ impl Studio {
         self.drag = None;
         self.warning = None;
         self.row = 0;
+        if !matches!(page, Page::Library | Page::Confirm) {
+            self.archive = false;
+        }
         if page != Page::Edit {
             self.draft = None
         }
@@ -210,7 +216,15 @@ impl Studio {
         self.go(Page::Edit);
         self.draft = Some((Entry::new(&path), Input::File(path)));
     }
+    fn items(&self) -> &[Entry] {
+        if self.archive {
+            &self.archived
+        } else {
+            &self.entries
+        }
+    }
     pub fn library(&mut self, s: &Settings) {
+        self.archive = false;
         self.go(Page::Library);
         self.index = self
             .entries
@@ -270,12 +284,25 @@ impl Studio {
                         .sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
                     self.go(Page::Closed)
                 }
-                Event::Removed(id) => {
-                    self.entries.retain(|e| e.id != id);
+                Event::Moved(id, new_id) => {
                     if s.imported == id {
-                        s.imported.clear()
+                        s.imported.clear();
                     }
-                    self.index = self.index.min(self.entries.len().saturating_sub(1));
+                    let (from, to) = if self.archive {
+                        (&mut self.archived, &mut self.entries)
+                    } else {
+                        (&mut self.entries, &mut self.archived)
+                    };
+                    if let Some(i) = from.iter().position(|v| v.id == id) {
+                        let mut entry = from.remove(i);
+                        if let Some(key) = new_id {
+                            entry.id = key;
+                            to.push(entry);
+                            to.sort_by(|a, b| a.name.cmp(&b.name));
+                        }
+                    }
+                    self.index = self.index.min(from.len().saturating_sub(1));
+                    self.player.clear();
                     self.go(Page::Library)
                 }
                 Event::Failed(e) => self.warning = Some(e),
@@ -283,8 +310,15 @@ impl Studio {
         }
         if s.album_art || self.is_album() {
             if let Some((generation, data)) = m.and_then(Media::cover) {
-                if self.cover.as_ref().is_none_or(|v| v.0 != generation) {
-                    self.cover = Some((generation, generation.to_string(), Input::Cover(data)))
+                if self.cover.as_ref().is_none_or(|v| {
+                    v.0 != generation
+                        || !matches!(&v.2,Input::Cover(prev) if Arc::ptr_eq(prev,&data))
+                }) {
+                    self.cover = Some((
+                        generation,
+                        uuid::Uuid::new_v4().to_string(),
+                        Input::Cover(data),
+                    ))
                 }
             } else {
                 self.cover = None
@@ -364,7 +398,7 @@ impl Studio {
         match self.page {
             Page::Library => {
                 self.index = (self.index as i32 + dir)
-                    .clamp(0, self.entries.len().saturating_sub(1) as i32)
+                    .clamp(0, self.items().len().saturating_sub(1) as i32)
                     as usize
             }
             Page::Edit => {
@@ -381,11 +415,21 @@ impl Studio {
         match (self.page, key) {
             (Page::Pick, _) => {}
             (Page::Confirm, Enter | NumpadEnter | KeyY) => {
-                self.player.remove(self.entries[self.index].id.clone());
+                let id = self.items()[self.index].id.clone();
+                if self.archive {
+                    self.player.purge(id)
+                } else {
+                    self.player.relocate(id, true)
+                }
                 self.busy = true
             }
             (Page::Confirm, Escape | KeyN) => self.go(Page::Library),
             (Page::Confirm, _) => {}
+            (Page::Library, KeyT) | (Page::Library, Escape) if self.archive || key == KeyT => {
+                self.archive = !self.archive;
+                self.index = 0;
+                self.go(Page::Library)
+            }
             (_, Escape) => {
                 if self
                     .draft
@@ -401,6 +445,14 @@ impl Studio {
             (_, ArrowDown | Tab) => self.scroll(1),
             (_, Home) => self.scroll(-100000),
             (_, End) => self.scroll(100000),
+            (Page::Library, _) if self.archive && self.archived.is_empty() => {}
+            (Page::Library, KeyR) if self.archive => {
+                self.player
+                    .relocate(self.archived[self.index].id.clone(), false);
+                self.busy = true;
+            }
+            (Page::Library, Delete) if self.archive => self.go(Page::Confirm),
+            (Page::Library, _) if self.archive => {}
             (Page::Library, KeyI) => self.pick(),
             (Page::Library, _) if self.entries.is_empty() => {}
             (Page::Library, KeyE) => {
@@ -523,7 +575,9 @@ impl Studio {
             Page::Pick => "CHOOSE AN IMAGE",
             Page::Edit if self.is_album() => "ALBUM ART",
             Page::Edit => "IMAGE STUDIO",
-            Page::Confirm => "REMOVE COPY?",
+            Page::Confirm if self.archive => "DELETE FOREVER?",
+            Page::Confirm => "ARCHIVE COPY?",
+            Page::Library if self.archive => "ARCHIVE",
             _ => "MY IMAGES",
         };
         let hy = if top > 3 { 2 } else { 1 };
@@ -560,7 +614,13 @@ impl Studio {
         let current = if let Some((entry, input)) = &self.draft {
             Some((entry, input))
         } else {
-            self.entries.get(self.index).map(|e| (e, &Input::Saved))
+            (if self.archive {
+                &self.archived
+            } else {
+                &self.entries
+            })
+            .get(self.index)
+            .map(|e| (e, &Input::Saved))
         };
         let mut name = String::new();
         let mut status = String::new();
@@ -601,7 +661,11 @@ impl Studio {
                 }
                 let n = self.player.count();
                 status = if n > 1 {
-                    format!("{n} frames")
+                    if s.reduce_flashing || s.reduce_motion {
+                        "Paused".into()
+                    } else {
+                        format!("{n} frames")
+                    }
                 } else {
                     "Still".into()
                 };
@@ -625,7 +689,11 @@ impl Studio {
                 px,
                 py + ph / 2,
                 pw,
-                "Import an image to start your library.",
+                if self.archive {
+                    "Archive is empty."
+                } else {
+                    "Import an image to start your library."
+                },
                 DIM,
             )
         }
@@ -645,6 +713,8 @@ impl Studio {
                 "Your original file stays on disk"
             } else if s.reduce_motion {
                 "Reduce motion · Static preview"
+            } else if s.reduce_flashing && self.player.count() > 1 {
+                "Reduce flashing · Paused"
             } else if edit {
                 "LIVE PREVIEW"
             } else {
@@ -664,7 +734,7 @@ impl Studio {
         let total = if edit {
             FIELDS.len()
         } else {
-            self.entries.len()
+            self.items().len()
         };
         let active = if edit { self.row } else { self.index };
         let grouped = edit && room >= 24;
@@ -825,7 +895,7 @@ impl Studio {
                     ));
                 }
             } else {
-                let e = &self.entries[i];
+                let e = &self.items()[i];
                 ui.text(pad + 2, line, &short(&e.name, panel - 12), WHITE, bg);
                 if !s.album_art && s.imported == e.id {
                     ui.text(end - 8, line, "Active", MINT, bg)
@@ -845,7 +915,21 @@ impl Studio {
         let by = h - if h >= 24 { 3 } else { 2 };
         let mut actions = vec![];
         if confirm {
-            actions.push(("[ Y ] Remove copy", KeyY, GOLD))
+            actions.push((
+                if self.archive {
+                    "[ Y ] Delete forever"
+                } else {
+                    "[ Y ] Archive on disk"
+                },
+                KeyY,
+                GOLD,
+            ))
+        } else if self.archive && !edit {
+            if total > 0 {
+                actions.push(("[ R ] Restore", KeyR, MINT));
+                actions.push(("[ Del ] Delete", Delete, GOLD));
+            }
+            actions.push(("[ T ] My images", KeyT, LILAC));
         } else if edit {
             actions.push((
                 "[ S ] Save & use",
@@ -857,9 +941,10 @@ impl Studio {
             if total > 0 {
                 actions.push(("[ Enter ] Use", Enter, MINT));
                 actions.push(("[ E ] Edit", KeyE, LILAC));
-                actions.push(("[ Del ] Remove", Delete, GOLD));
+                actions.push(("[ Del ] Archive", Delete, GOLD));
             }
             actions.push(("[ I ] Import", KeyI, MINT));
+            actions.push(("[ T ] Archive", KeyT, LILAC));
         }
         let mut x = pad;
         let mut y = by;
@@ -890,9 +975,17 @@ impl Studio {
         } else if !wide {
             ""
         } else if confirm {
-            "Remove the selected copy from My images?"
+            if self.archive {
+                "Permanently delete the app copy?"
+            } else {
+                "Keeps a copy on disk. T opens Archive."
+            }
         } else if !edit {
-            "↑ ↓  Browse"
+            if self.archive {
+                "Saved on disk"
+            } else {
+                "↑ ↓  Browse"
+            }
         } else if self.row >= 10 && s.reduce_motion {
             "Turn off Reduce motion to preview effects"
         } else if matches!(FIELDS[self.row], Sparkle | Glitch) && s.reduce_flashing {

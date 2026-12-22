@@ -227,7 +227,7 @@ impl NowPlaying for Linux {
         Ok(())
     }
 }
-pub async fn run(tx: watch::Sender<Feed>, rx: mpsc::Receiver<Request>, pin: String) -> Result<()> {
+pub async fn run(tx: watch::Sender<Feed>, rx: Inbox, pin: String) -> Result<()> {
     let player = Linux {
         bus: Connection::session().await?,
         pin,

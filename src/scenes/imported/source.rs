@@ -61,14 +61,21 @@ fn read(path: &Path, max: usize) -> Result<Vec<u8>> {
     ensure!(data.len() <= max, "File exceeds size limit");
     Ok(data)
 }
-pub fn catalog() -> Vec<Entry> {
+pub fn catalog(archived: bool) -> Vec<Entry> {
     let mut entries = vec![];
     if let Some(root) = root()
         && let Ok(items) = fs::read_dir(root)
     {
         for item in items.flatten() {
             let id = item.file_name().to_string_lossy().into_owned();
-            if Uuid::try_parse(&id).is_ok()
+            let Some(name) = (if archived {
+                id.strip_prefix("removed-")
+            } else {
+                Some(id.as_str())
+            }) else {
+                continue;
+            };
+            if Uuid::try_parse(name).is_ok()
                 && item.file_type().is_ok_and(|t| t.is_dir())
                 && let Ok(data) = read(&item.path().join("settings.json"), 16384)
                 && let Ok(mut entry) = serde_json::from_slice::<Entry>(&data)
@@ -190,19 +197,74 @@ impl Source {
         Ok(())
     }
     pub fn save(&self, entry: &Entry, new: bool) -> Result<()> {
-        self.save_at(&folder(&entry.id)?, entry, new)
+        let dest = folder(&entry.id)?;
+        if !new {
+            return self.save_at(&dest, entry, false);
+        }
+        fs::create_dir_all(dest.parent().context("Missing gallery")?)?;
+        let stage = dest.with_file_name(format!("pending-{}", Uuid::new_v4()));
+        fs::create_dir(&stage)?;
+        let result = self
+            .save_at(&stage, entry, true)
+            .and_then(|()| Ok(fs::rename(&stage, &dest)?));
+        if result.is_err() {
+            let _ = fs::remove_dir_all(&stage);
+        }
+        result
     }
 }
 fn folder(id: &str) -> Result<PathBuf> {
-    Uuid::try_parse(id)?;
+    Uuid::try_parse(id.strip_prefix("removed-").unwrap_or(id))?;
     Ok(root().context("No data folder")?.join(id))
 }
-pub fn remove(id: &str) -> Result<()> {
+pub fn relocate(id: &str, archive: bool) -> Result<String> {
+    ensure!(
+        id.starts_with("removed-") != archive,
+        "Invalid image location"
+    );
     let dir = folder(id)?;
-    fs::rename(
-        &dir,
-        dir.with_file_name(format!("removed-{}", Uuid::new_v4())),
-    )?;
+    ensure!(
+        fs::symlink_metadata(&dir)?.file_type().is_dir(),
+        "Invalid image directory"
+    );
+    let prefix = if archive { "removed-" } else { "" };
+    let new_id = format!("{prefix}{}", Uuid::new_v4());
+    fs::rename(&dir, dir.with_file_name(&new_id))?;
+    Ok(new_id)
+}
+pub fn purge(id: &str) -> Result<()> {
+    ensure!(
+        id.starts_with("removed-"),
+        "Archive the image before deleting it"
+    );
+    purge_frames(&folder(id)?)
+}
+fn purge_frames(dir: &Path) -> Result<()> {
+    ensure!(
+        fs::symlink_metadata(dir)?.file_type().is_dir(),
+        "Invalid archive directory"
+    );
+    let mut owned = Vec::new();
+    for item in fs::read_dir(dir)? {
+        let item = item?;
+        let name = item.file_name();
+        let name = name.to_str().context("Unknown archive file")?;
+        let frame = name
+            .strip_suffix(".png")
+            .and_then(|v| v.parse::<usize>().ok())
+            .is_some_and(|i| i < FRAMES && name == format!("{i}.png"));
+        ensure!(
+            item.file_type()?.is_file()
+                && (frame || matches!(name, "timing.json" | "settings.json")),
+            "Unexpected archive content. Nothing deleted."
+        );
+        owned.push(item.path());
+    }
+    owned.sort_by_key(|p| p.ends_with("settings.json"));
+    for file in owned {
+        fs::remove_file(file)?;
+    }
+    fs::remove_dir(dir)?;
     Ok(())
 }
 
@@ -232,10 +294,13 @@ mod tests {
         let copy = Source::restore(&dir)?;
         assert_eq!(copy.delays, source.delays);
         assert_eq!(copy.frames, source.frames);
-        for file in fs::read_dir(&dir)? {
-            fs::remove_file(file?.path())?
-        }
-        fs::remove_dir(dir)?;
+        fs::write(dir.join("unrelated.txt"), "keep")?;
+        assert!(purge_frames(&dir).is_err());
+        assert!(dir.join("0.png").exists());
+        fs::remove_file(dir.join("unrelated.txt"))?;
+        purge_frames(&dir)?;
+        assert!(!dir.exists());
+        assert!(purge(&entry.id).is_err());
         Ok(())
     }
     #[test]

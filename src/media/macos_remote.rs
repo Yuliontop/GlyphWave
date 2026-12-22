@@ -11,6 +11,7 @@ struct Mac {
     active: Option<(String, TrackInfo)>,
     art: Arc<Artwork>,
     encoding: bool,
+    seek_blocked: bool,
     anchor: Option<(Option<SystemTime>, Option<f64>, PlaybackState)>,
 }
 
@@ -113,6 +114,7 @@ impl NowPlaying for Mac {
             self.art = Default::default();
             self.anchor = None;
             self.encoding = false;
+            self.seek_blocked = false;
             self.active = Some((id, track.clone()));
         }
         if self
@@ -140,7 +142,8 @@ impl NowPlaying for Mac {
             toggle: true,
             next: true,
             previous: true,
-            seek: (duration > 0. && info.elapsed_time.is_some()).then_some((0., duration)),
+            seek: (!self.seek_blocked && duration > 0. && info.elapsed_time.is_some())
+                .then_some((0., duration)),
         };
         Ok(Some(Report {
             art: self.art.clone(),
@@ -151,6 +154,12 @@ impl NowPlaying for Mac {
     }
     async fn command(&mut self, cmd: Command) -> Result<()> {
         let (id, track) = self.active.clone().context("No current app")?;
+        let previous = self.anchor.map(|(stamp, time, _)| (stamp, time));
+        let target = self.active.clone();
+        let start = Instant::now();
+        if matches!(cmd, Command::SeekTo(_)) {
+            self.seek_blocked = true;
+        }
         let remote = self.remote.clone();
         let ok = tokio::task::spawn_blocking(move || {
             let same = remote
@@ -172,16 +181,42 @@ impl NowPlaying for Mac {
         })
         .await?;
         anyhow::ensure!(ok, "MediaRemote rejected command");
-        if let Command::SeekTo(t) = cmd
-            && let Some((_, _, state)) = &mut self.anchor
-        {
-            state.position = t;
-            state.at = Instant::now();
+        if let Command::SeekTo(t) = cmd {
+            let (id, track) = target.context("Session changed")?;
+            loop {
+                {
+                    let guard = self.remote.get_info();
+                    let info = guard.as_ref().context("Player stopped")?;
+                    anyhow::ensure!(
+                        identity(info).0 == id && info.title.as_ref() == Some(&track.title),
+                        "Session changed"
+                    );
+                    let rate = if info.is_playing == Some(true) {
+                        info.playback_rate.unwrap_or(1.)
+                    } else {
+                        0.
+                    };
+                    if previous != Some((info.info_update_time, info.elapsed_time))
+                        && info.elapsed_time.is_some_and(|pos| {
+                            pos >= t - 0.75
+                                && pos <= t + 0.75 + start.elapsed().as_secs_f64() * rate
+                        })
+                    {
+                        self.seek_blocked = false;
+                        break;
+                    }
+                }
+                anyhow::ensure!(
+                    start.elapsed() < Duration::from_millis(1400),
+                    "No seek confirmation"
+                );
+                tokio::time::sleep(Duration::from_millis(60)).await;
+            }
         }
         Ok(())
     }
 }
-pub async fn run(tx: watch::Sender<Feed>, rx: mpsc::Receiver<Request>, pin: String) -> Result<()> {
+pub async fn run(tx: watch::Sender<Feed>, rx: Inbox, pin: String) -> Result<()> {
     let remote = Arc::new(NowPlayingPerl::new());
     watch_player(
         Mac {
@@ -191,6 +226,7 @@ pub async fn run(tx: watch::Sender<Feed>, rx: mpsc::Receiver<Request>, pin: Stri
             active: None,
             art: Default::default(),
             encoding: false,
+            seek_blocked: false,
             anchor: None,
         },
         tx,

@@ -12,6 +12,7 @@ pub struct Lrclib {
     next: Instant,
     cooldown: Option<Instant>,
     base: String,
+    incomplete: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -26,6 +27,9 @@ struct Record {
 }
 
 pub fn stripped(s: &str) -> &str {
+    strip_suffixes(s, false)
+}
+fn strip_suffixes(s: &str, identity: bool) -> &str {
     let mut s = s.trim();
     while let Some((i, sep)) = s.rmatch_indices(['(', '[', '-', '–', '—']).next() {
         if matches!(sep, "-" | "–" | "—") && !s[..i].ends_with(' ') {
@@ -35,6 +39,24 @@ pub fn stripped(s: &str) -> &str {
             .trim()
             .trim_end_matches([')', ']'])
             .to_lowercase();
+        if identity
+            && !matches!(
+                suffix.as_str(),
+                "official video"
+                    | "official visualizer"
+                    | "official lyric video"
+                    | "official music visualizer"
+                    | "official music video"
+                    | "official audio"
+                    | "lyrics"
+                    | "lyric video"
+                    | "visualizer"
+                    | "hd"
+                    | "4k"
+            )
+        {
+            break;
+        }
         if ![
             "feat.",
             "feat ",
@@ -65,8 +87,16 @@ pub fn stripped(s: &str) -> &str {
             "stereo",
         ]
         .iter()
-        .any(|key| suffix.starts_with(key))
-            && !suffix.contains(" remaster")
+        .any(|key| {
+            suffix.strip_prefix(key).is_some_and(|rest| {
+                key.ends_with([' ', '.'])
+                    || rest.is_empty()
+                    || rest.starts_with(|c: char| !c.is_alphanumeric())
+                    || (*key == "remaster" && (rest == "ed" || rest.starts_with("ed ")))
+            })
+        }) && !suffix
+            .split_whitespace()
+            .any(|w| matches!(w, "remaster" | "remastered"))
         {
             break;
         }
@@ -85,10 +115,20 @@ pub(super) fn normalized(s: &str) -> String {
         .collect()
 }
 pub fn key(q: &Query) -> String {
+    // Search may ignore versions. Cache and offset identity must not.
+    let part = |v: &str| {
+        strip_suffixes(v, true)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+            .replace('%', "%25")
+            .replace('|', "%7c")
+    };
     format!(
-        "{}|{}|{:.0}",
-        normalized(&q.artist),
-        normalized(&q.title),
+        "v2|{}|{}|{:.0}",
+        part(&q.artist),
+        part(&q.title),
         q.duration
     )
 }
@@ -171,6 +211,7 @@ impl Lrclib {
             client,
             next: Instant::now(),
             cooldown: None,
+            incomplete: false,
             base: "https://lrclib.net/api".into(),
         })
     }
@@ -238,7 +279,10 @@ impl Lrclib {
                     Some(p) => return Ok(Some(p)),
                     None => {}
                 },
-                Err(_) if fallback.is_some() => return Ok(fallback),
+                Err(_) if fallback.is_some() => {
+                    self.incomplete = true;
+                    return Ok(fallback);
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -247,13 +291,20 @@ impl Lrclib {
             .await
         {
             Ok(rows) => Ok(best(q, rows).or(fallback)),
-            Err(_) if fallback.is_some() => Ok(fallback),
+            Err(_) if fallback.is_some() => {
+                self.incomplete = true;
+                Ok(fallback)
+            }
             Err(e) => Err(e),
         }
     }
 }
 impl LyricsProvider for Lrclib {
+    fn incomplete(&self) -> bool {
+        self.incomplete
+    }
     async fn fetch(&mut self, q: &Query) -> Result<Option<Payload>> {
+        self.incomplete = false;
         let result = self.lookup(q).await;
         if result.is_err() && self.cooldown.is_none_or(|end| end <= Instant::now()) {
             self.cooldown = Some(Instant::now() + Duration::from_secs(5));
@@ -376,5 +427,103 @@ mod tests {
         assert!(paths[0].starts_with("GET /get?") && paths[0].contains("Live"));
         assert!(paths[1].starts_with("GET /get?") && !paths[1].contains("Live"));
         assert!(paths[2].starts_with("GET /search?") && !paths[2].contains("duration"));
+    }
+}
+
+#[cfg(test)]
+mod qa_regression {
+    use super::*;
+    #[test]
+    fn qa_separate_recordings() {
+        let q = |name: &str| Query {
+            title: name.into(),
+            artist: "Studio".into(),
+            duration: 180.,
+            album: String::new(),
+        };
+        for (a, b) in [
+            ("Signal", "Signal (Live)"),
+            ("☀", "☂"),
+            ("Signal", "Signal (Liverpool)"),
+        ] {
+            println!("{} = {} -> {}", a, b, key(&q(a)));
+            assert_ne!(key(&q(a)), key(&q(b)));
+        }
+    }
+    #[tokio::test]
+    async fn qa_partial_search_cache() {
+        use std::{
+            io::{BufRead, BufReader, Write},
+            net::TcpListener,
+        };
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut provider = Lrclib::new().unwrap();
+        provider.client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+        provider.base = format!("http://{}", server.local_addr().unwrap());
+        let task = std::thread::spawn(move || {
+            server.set_nonblocking(true).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(8);
+            for (status, body) in [
+                (
+                    "200 OK",
+                    r#"{"trackName":"Signal","artistName":"Studio","duration":180,"plainLyrics":"first line"}"#,
+                ),
+                ("503 Service Unavailable", "{}"),
+            ] {
+                let (mut stream, _) = loop {
+                    match server.accept() {
+                        Ok(pair) => break pair,
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                && Instant::now() < deadline =>
+                        {
+                            std::thread::sleep(Duration::from_millis(10))
+                        }
+                        Err(e) => panic!("missing fixture request: {e}"),
+                    }
+                };
+                // Windows can inherit nonblocking mode from the listener.
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                for line in BufReader::new(&stream).lines() {
+                    if line.unwrap().is_empty() {
+                        break;
+                    }
+                }
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        let q = Query {
+            title: "Signal".into(),
+            artist: "Studio".into(),
+            duration: 180.,
+            album: String::new(),
+        };
+        let cache = crate::lyrics::cache::Cache(
+            std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()),
+        );
+        let view =
+            crate::lyrics::lookup(&q, key(&q), Some(&cache), Some(&mut provider), false).await;
+        task.join().unwrap();
+        let hit = cache.read(&key(&q));
+        if let Ok(files) = std::fs::read_dir(&cache.0) {
+            for f in files.flatten() {
+                std::fs::remove_file(f.path()).unwrap();
+            }
+            std::fs::remove_dir(&cache.0).unwrap();
+        }
+        assert!(matches!(view, crate::lyrics::View::Ready(_)));
+        assert!(hit.is_none(), "temporary search failure was cached");
     }
 }

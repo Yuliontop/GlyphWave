@@ -41,7 +41,13 @@ impl SyncClock {
     pub fn at(&self, now: Instant) -> f64 {
         let Some(a) = self.anchor else { return 0. };
         let age = now.saturating_duration_since(a.at).as_secs_f64();
-        (a.position_at(now) + self.residual * (1. - age / 0.25).max(0.)).max(0.)
+        // A lagging sample must never pull the displayed time backwards.
+        let window = if self.residual > 0. && a.rate > 0. {
+            (self.residual * 1.25 / a.rate).max(0.25)
+        } else {
+            0.25
+        };
+        (a.position_at(now) + self.residual * (1. - age / window).max(0.)).max(0.)
     }
     pub fn now(&self) -> f64 {
         self.at(Instant::now())
@@ -104,5 +110,35 @@ mod tests {
             c.update(r, true);
             assert_eq!(c.at(r.at + Duration::from_secs(3)), 5. + 3. * rate);
         }
+    }
+}
+
+#[cfg(test)]
+mod qa_regression {
+    use super::*;
+    #[test]
+    fn qa_clock_backwards() {
+        let mut c = SyncClock::default();
+        let t = Instant::now();
+        let s = PlaybackState {
+            at: t,
+            position: 10.,
+            playing: true,
+            rate: 1.,
+        };
+        c.update(s, true);
+        let now = t + std::time::Duration::from_secs(1);
+        c.update(
+            PlaybackState {
+                at: now,
+                position: 10.65,
+                ..s
+            },
+            false,
+        );
+        let a = c.at(now);
+        let b = c.at(now + std::time::Duration::from_millis(250));
+        println!("clock {a} -> {b}");
+        assert!(b >= a, "clock regressed from {a} to {b}");
     }
 }

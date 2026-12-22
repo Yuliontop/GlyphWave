@@ -136,7 +136,7 @@ fn valid_id(id: &str) -> bool {
 fn spotify_blocked(s: &Settings) -> Option<&'static str> {
     if std::env::args_os().any(|v| v == "--mock" || v == "--offline") {
         Some("Offline")
-    } else if !s.source.is_empty() || std::env::args_os().any(|v| v == "--source") {
+    } else if !s.source.is_empty() {
         Some("Use Auto first")
     } else {
         None
@@ -222,7 +222,9 @@ impl Item {
             Import => {
                 "Choose a PNG, JPEG, BMP, GIF or WebP. You can also drop a file into the window."
             }
-            Manage => "Preview, edit or remove local copies. Your original files stay untouched.",
+            Manage => {
+                "Archive keeps copies on disk. Press T in My images to restore or permanently delete them. Original files stay untouched."
+            }
             AlbumStyle => {
                 "Adjust how album covers look. Save to apply these settings to every track."
             }
@@ -263,7 +265,7 @@ impl Item {
                 "Hide playback controls after four seconds. Move the pointer to bring them back."
             }
             Flashes => {
-                "On by default. Softens the stutter effect, limits bright accents and disables lightning."
+                "On by default. Softens the stutter effect, limits bright accents, disables lightning and pauses imported animations."
             }
             Reduced => {
                 "Run the scene at 30% speed, stop animated scrolling and disable decorative text motion."

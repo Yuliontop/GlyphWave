@@ -1,6 +1,6 @@
 [package]
 name = "glyphwave"
-version = "1.0.0"
+version = "1.0.1"
 description = "A desktop ASCII music visualizer with synchronized lyrics"
 edition = "2024"
 

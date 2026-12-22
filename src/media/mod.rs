@@ -53,20 +53,47 @@ struct Artwork {
     requested: std::sync::atomic::AtomicBool,
     bytes: std::sync::OnceLock<Arc<[u8]>>,
     #[cfg(any(target_os = "linux", feature = "spotify"))]
-    started: std::sync::atomic::AtomicBool,
+    fetch: std::sync::Mutex<Fetch>,
+    #[cfg(feature = "spotify")]
+    location: Option<String>,
+}
+#[cfg(any(target_os = "linux", feature = "spotify"))]
+#[derive(Default)]
+struct Fetch {
+    busy: bool,
+    attempts: u8,
+    retry: Option<Instant>,
 }
 #[cfg(any(target_os = "linux", feature = "spotify"))]
 impl Artwork {
     fn load_url(self: &Arc<Self>, location: &str, offline: bool) {
         use std::sync::atomic::Ordering;
-        if !self.requested.load(Ordering::Relaxed) || self.started.swap(true, Ordering::Relaxed) {
+        if !self.requested.load(Ordering::Relaxed)
+            || self.bytes.get().is_some()
+            || (offline && !location.starts_with("file:"))
+        {
             return;
         }
+        let mut state = self.fetch.lock().unwrap();
+        if state.busy || state.retry.is_some_and(|t| t > Instant::now()) {
+            return;
+        }
+        state.busy = true;
         let target = self.clone();
         let location = location.to_owned();
         tokio::spawn(async move {
-            if let Ok(data) = Self::read(&location, offline).await {
-                let _ = target.bytes.set(data.into());
+            let result = Self::read(&location, offline).await;
+            let mut state = target.fetch.lock().unwrap();
+            state.busy = false;
+            match result {
+                Ok(bytes) if !bytes.is_empty() => {
+                    let _ = target.bytes.set(bytes.into());
+                }
+                _ => {
+                    state.attempts = (state.attempts + 1).min(6);
+                    state.retry = Some(Instant::now() + Duration::from_secs(1 << state.attempts));
+                    target.requested.store(false, Ordering::Relaxed);
+                }
             }
         });
     }
@@ -94,7 +121,11 @@ impl Artwork {
         }
         anyhow::ensure!(!offline && url.scheme() == "https", "Remote cover disabled");
         let mut res = reqwest::Client::builder()
-            .user_agent("GlyphWave/0.1 (album artwork)")
+            .user_agent(concat!(
+                "GlyphWave/",
+                env!("CARGO_PKG_VERSION"),
+                " (album artwork)"
+            ))
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(5))
             .build()?
@@ -132,10 +163,14 @@ enum Operation {
     Spotify(String),
     Control(Command, Instant),
     Offset(i32),
-    Pin(String),
+}
+struct Inbox {
+    commands: mpsc::Receiver<Request>,
+    pins: watch::Receiver<(u64, String)>,
 }
 #[derive(Clone, Default)]
 struct Feed {
+    pin_revision: u64,
     #[cfg(feature = "spotify")]
     spotify: &'static str,
     handled: Option<Instant>,
@@ -197,7 +232,7 @@ fn save_offset(track: &TrackInfo, value: i32) -> Result<()> {
 async fn watch_player(
     mut player: impl NowPlaying,
     tx: watch::Sender<Feed>,
-    mut commands: mpsc::Receiver<Request>,
+    mut inbox: Inbox,
 ) -> Result<()> {
     let wake = Arc::new(Notify::new());
     if let Err(error) = player.subscribe(wake.clone()) {
@@ -207,6 +242,7 @@ async fn watch_player(
     let mut offset = 0;
     let mut failures = 0;
     let mut generation = 0;
+    let mut pin_revision = 0;
     let mut rejected = 0;
     let mut handled = None;
     let mut controls = Controls::default();
@@ -247,6 +283,7 @@ async fn watch_player(
                 }
                 if tx
                     .send(Feed {
+                        pin_revision,
                         #[cfg(feature = "spotify")]
                         spotify,
                         report,
@@ -289,13 +326,27 @@ async fn watch_player(
         }
         let delay = if failures > 2 { 1500 } else { 300 };
         tokio::select! {
-            _=tokio::time::sleep(Duration::from_millis(delay))=>{},
-            _=wake.notified()=>{},
-            request=commands.recv()=>{
+            biased;
+            changed=inbox.pins.changed()=>{
+                if changed.is_err(){break}
+                let (revision,source)=inbox.pins.borrow_and_update().clone();
+                pin_revision=revision;
+                #[cfg(feature="spotify")]
+                {link=None;}
+                generation+=1;
+                active=None;
+                controls=Controls::default();
+                offset=0;
+                player.pin(source);
+            },
+            request=inbox.commands.recv()=>{
+
                 let Some(Request(id,op))=request else {break};
                 if let Operation::Control(_,sent)=&op {handled=Some(*sent);}
                 if matches!(op,Operation::Control(..)|Operation::Offset(_)) && (id!=generation || failures>0) {rejected+=1;continue;}
                 match op {
+                    #[cfg(feature="spotify")]
+                    Operation::Spotify(_) if id!=generation=>{rejected+=1;continue;}
                     #[cfg(feature="spotify")]
                     Operation::Spotify(id)=>{
                         link=None;
@@ -303,21 +354,18 @@ async fn watch_player(
                             link=Some(spotify_api::Link::start(id,wake.clone()));
                         }
                     }
-                    Operation::Pin(source)=>{
-                        #[cfg(feature="spotify")]
-                        {link=None;}
-                        player.pin(source)
-                    },
-                    Operation::Control(cmd,_)=>{
+                    Operation::Control(cmd,sent)=>{
                         if !controls.allows(cmd) {rejected+=1;continue;}
+                        let deadline=tokio::time::Instant::from_std(sent+Duration::from_secs(2));
+                        if tokio::time::Instant::now()>=deadline {rejected+=1; continue;}
                         let execute=async{
                             #[cfg(feature="spotify")]
                             if let (Some(api),Some(report))=(&link,&remote){
-                                return api.send(&report.track,cmd).await
+                                return api.send(&report.track,cmd,deadline).await
                             }
                             player.command(cmd).await
                         };
-                        match tokio::time::timeout(Duration::from_secs(2),execute).await {
+                        match tokio::time::timeout_at(deadline,execute).await {
                             Ok(Ok(()))=>tracing::debug!(?cmd,"Playback command accepted"),
                             result=>{rejected+=1;tracing::warn!(?cmd,?result,"Playback command failed");}
                         }
@@ -327,7 +375,9 @@ async fn watch_player(
                         if let Err(error)=save_offset(track,offset){tracing::warn!(%error,"Cannot save lyric offset");}
                     },
                 }
-            }
+            },
+            _=wake.notified()=>{},
+            _=tokio::time::sleep(Duration::from_millis(delay))=>{},
         }
     }
     Ok(())
@@ -336,6 +386,7 @@ async fn watch_player(
 pub struct Media {
     feed: watch::Receiver<Feed>,
     commands: mpsc::Sender<Request>,
+    pins: watch::Sender<(u64, String)>,
     current: Feed,
     clock: SyncClock,
     trace: bool,
@@ -344,6 +395,9 @@ pub struct Media {
 impl Media {
     #[cfg(feature = "spotify")]
     pub fn spotify(&self, change: Option<String>) -> &'static str {
+        if self.switching() {
+            return "Switching source";
+        }
         if let Some(id) = change {
             if self
                 .commands
@@ -361,18 +415,29 @@ impl Media {
     }
     pub fn configure(&mut self, s: &crate::config::Settings, source_changed: bool) {
         self.global_ms = s.lyric_offset_ms;
-        if source_changed
-            && let Err(e) = self.commands.try_send(Request(
-                self.current.generation,
-                Operation::Pin(s.source.clone()),
-            ))
-        {
-            tracing::warn!(%e,"Cannot select playback source");
+        if source_changed {
+            self.pins.send_modify(|(revision, source)| {
+                *revision += 1;
+                source.clone_from(&s.source)
+            });
+            self.current.report = None;
+            self.current.offset = 0;
         }
+    }
+    pub fn worker_closed(&self) -> bool {
+        self.commands.is_closed()
+    }
+    pub fn switching(&self) -> bool {
+        self.current.pin_revision != self.pins.borrow().0
     }
     pub fn start(mock: bool, trace: bool, global_ms: i32, source: String) -> Result<Self> {
         let (tx, feed) = watch::channel(Feed::default());
-        let (commands, rx) = mpsc::channel(16);
+        let (commands, queue) = mpsc::channel(16);
+        let (pins, selection) = watch::channel((0, source.clone()));
+        let rx = Inbox {
+            commands: queue,
+            pins: selection,
+        };
         std::thread::Builder::new()
             .name("now-playing".into())
             .spawn(move || {
@@ -383,11 +448,6 @@ impl Media {
                     if mock {
                         return rt.block_on(watch_player(mock::Mock::new(), tx.clone(), rx));
                     }
-                    let source = std::env::args_os()
-                        .skip_while(|v| v != "--source")
-                        .nth(1)
-                        .map(|v| v.to_string_lossy().into_owned())
-                        .unwrap_or(source);
                     #[cfg(windows)]
                     return rt.block_on(windows_smtc::run(tx.clone(), rx, source));
                     #[cfg(target_os = "linux")]
@@ -408,6 +468,7 @@ impl Media {
         Ok(Self {
             feed,
             commands,
+            pins,
             current: Feed::default(),
             clock: SyncClock::default(),
             trace,
@@ -419,6 +480,10 @@ impl Media {
             return;
         }
         let next = self.feed.borrow_and_update().clone();
+        if next.pin_revision != self.pins.borrow().0 {
+            self.current.unavailable = next.unavailable;
+            return;
+        }
         if let Some(r) = &next.report {
             let changed = self
                 .current
@@ -474,6 +539,9 @@ impl Media {
         (position + f64::from(self.current.offset + self.global_ms) / 1000.).max(0.)
     }
     pub fn controls(&self) -> Controls {
+        if self.switching() {
+            return Controls::default();
+        }
         self.current
             .report
             .as_ref()
@@ -590,6 +658,7 @@ mod tests {
         let mut media = Media {
             feed,
             commands,
+            pins: watch::channel((0, String::new())).0,
             current: Feed::default(),
             clock: SyncClock::default(),
             trace: false,
@@ -616,6 +685,7 @@ mod tests {
         let mut media = Media {
             feed,
             commands,
+            pins: watch::channel((0, String::new())).0,
             current: Feed::default(),
             clock: SyncClock::default(),
             trace: false,
@@ -651,7 +721,12 @@ mod tests {
     async fn worker_forwards_commands_and_exits_when_client_drops() {
         let (tx, mut feed) = watch::channel(Feed::default());
         let (commands, rx) = mpsc::channel(2);
-        let task = tokio::spawn(watch_player(mock::Mock::new(), tx, rx));
+        let (_pins, pins) = watch::channel((0, String::new()));
+        let task = tokio::spawn(watch_player(
+            mock::Mock::new(),
+            tx,
+            Inbox { commands: rx, pins },
+        ));
         feed.changed().await.unwrap();
         assert!(feed.borrow().report.as_ref().unwrap().state.playing);
         commands
@@ -685,6 +760,7 @@ mod tests {
         let mut media = Media {
             feed,
             commands,
+            pins: watch::channel((0, String::new())).0,
             current: Feed::default(),
             clock: SyncClock::default(),
             trace: false,
@@ -778,5 +854,102 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod qa_regression {
+    use super::*;
+    #[tokio::test]
+    async fn pin_precedes_backlog_and_rejects_stale_controls() {
+        let (tx, mut feed) = watch::channel(Feed::default());
+        let (commands, queue) = mpsc::channel(16);
+        let (pins, selection) = watch::channel((0, String::new()));
+        let task = tokio::spawn(watch_player(
+            mock::Mock::new(),
+            tx,
+            Inbox {
+                commands: queue,
+                pins: selection,
+            },
+        ));
+        feed.changed().await.unwrap();
+        let original = feed.borrow_and_update().generation;
+        for _ in 0..16 {
+            assert!(
+                commands
+                    .try_send(Request(
+                        original,
+                        Operation::Control(Command::Next, Instant::now())
+                    ))
+                    .is_ok()
+            );
+        }
+        pins.send_replace((1, "first".into()));
+        pins.send_replace((2, "latest".into()));
+        let updated = tokio::time::timeout(
+            Duration::from_secs(2),
+            feed.wait_for(|f| f.pin_revision == 2 && f.rejected == 16),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .clone();
+        assert_eq!(updated.report.as_ref().unwrap().track.title, "Night Signal");
+        assert!(
+            commands
+                .try_send(Request(
+                    updated.generation,
+                    Operation::Control(Command::Next, Instant::now())
+                ))
+                .is_ok()
+        );
+        let next = tokio::time::timeout(
+            Duration::from_secs(2),
+            feed.wait_for(|f| f.generation > updated.generation),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .clone();
+        assert_eq!(next.report.unwrap().track.title, "Blue Hour");
+        drop(commands);
+        task.await.unwrap().unwrap();
+    }
+    #[test]
+    fn qa_saturated_pin() {
+        let (_tx, feed) = watch::channel(Feed::default());
+        let (commands, mut rx) = mpsc::channel(16);
+        for _ in 0..16 {
+            commands
+                .try_send(Request(0, Operation::Offset(100)))
+                .ok()
+                .unwrap();
+        }
+        let (pins, mut selection) = watch::channel((0, String::new()));
+        let mut m = Media {
+            feed,
+            commands,
+            pins,
+            current: Feed::default(),
+            clock: SyncClock::default(),
+            trace: false,
+            global_ms: 0,
+        };
+        let s = crate::config::Settings {
+            source: "chosen".into(),
+            ..Default::default()
+        };
+        m.configure(&s, true);
+        for _ in 0..16 {
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(Request(_, Operation::Offset(_)))
+            ))
+        }
+        m.configure(&s, false);
+        assert!(m.switching());
+        assert_eq!(*selection.borrow_and_update(), (1, "chosen".to_string()));
+        assert!(m.send(Command::PlayPause).is_none());
     }
 }

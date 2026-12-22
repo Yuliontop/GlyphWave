@@ -256,7 +256,10 @@ pub struct App {
     pub error: Option<anyhow::Error>,
 }
 impl App {
-    pub fn new(settings: Settings, pattern: bool) -> Result<Self> {
+    pub fn new(mut settings: Settings, pattern: bool) -> Result<Self> {
+        if let Some(source) = std::env::args_os().skip_while(|v| v != "--source").nth(1) {
+            settings.source = source.to_string_lossy().into_owned();
+        }
         let media = if pattern {
             None
         } else {
@@ -281,7 +284,7 @@ impl App {
             pending: None,
             atlas_size: settings.font_size,
             applied: settings.clone(),
-            store: crate::config::Store::new()?,
+            store: crate::config::Store::new(&settings)?,
             gpu: None,
             settings,
             start: Instant::now(),
@@ -409,8 +412,18 @@ impl App {
         if self.pattern {
             pattern::draw(&mut gpu.grid, t, &self.settings, self.pacer.fps);
         } else {
-            self.ui
-                .draw(&mut gpu.grid, t, &self.settings, self.store.status());
+            self.ui.draw(
+                &mut gpu.grid,
+                t,
+                &self.settings,
+                if self.ui.media.as_ref().is_some_and(|m| m.worker_closed()) {
+                    "Media unavailable"
+                } else if self.ui.media.as_ref().is_some_and(|m| m.switching()) {
+                    "Switching source…"
+                } else {
+                    self.store.status()
+                },
+            );
             if self.settings.show_fps {
                 pattern::stats(&mut gpu.grid.ui, self.pacer.fps);
             }

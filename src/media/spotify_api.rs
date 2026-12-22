@@ -108,14 +108,19 @@ fn playback(json: &Value, at: Instant, old: Option<&Report>) -> Option<Report> {
         toggle: allowed(if playing { "pausing" } else { "resuming" }),
         seek: (duration > 0. && allowed("seeking")).then_some((0., duration)),
     };
-    let art = old
-        .filter(|r| r.track == track)
-        .map(|r| r.art.clone())
-        .unwrap_or_default();
-    if let Some(url) = item["album"]["images"][0]["url"]
+    let url = item["album"]["images"][0]["url"]
         .as_str()
-        .filter(|s| s.starts_with("https://"))
-    {
+        .filter(|s| s.starts_with("https://"));
+    let art = old
+        .filter(|r| r.track == track && r.art.location.as_deref() == url)
+        .map(|r| r.art.clone())
+        .unwrap_or_else(|| {
+            Arc::new(Artwork {
+                location: url.map(str::to_owned),
+                ..Default::default()
+            })
+        });
+    if let Some(url) = url {
         art.load_url(url, false)
     }
     Some(Report {
@@ -146,7 +151,12 @@ async fn control(
     }
 }
 
-type Control = (TrackInfo, Command, oneshot::Sender<bool>);
+type Control = (
+    TrackInfo,
+    Command,
+    tokio::time::Instant,
+    oneshot::Sender<bool>,
+);
 type Update = (&'static str, Option<Report>);
 async fn run(
     id: String,
@@ -162,14 +172,35 @@ async fn run(
         push("Retry sign-in", None);
         return;
     };
-    let mut active = None;
+    let mut active: Option<Report> = None;
+    let mut due = tokio::time::Instant::now();
     loop {
-        let start = Instant::now();
-        let result = timeout(
-            Duration::from_secs(4),
-            api.api_get("me/player", &Default::default()),
-        )
-        .await;
+        // Dropping a superseded GET prevents a stale poll undoing a control.
+        let (start, result) = tokio::select! {
+            biased;
+            request=rx.recv()=>{
+                let Some((track,cmd,deadline,done))=request else{return};
+                if done.is_closed() || tokio::time::Instant::now()>=deadline {continue}
+                let Some(report)=active.as_ref().filter(|r| r.track==track && r.controls.allows(cmd))
+                    else{let _=done.send(false);continue};
+                let ok=matches!(tokio::time::timeout_at(deadline,control(&api,cmd,report.state.playing)).await,Ok(Ok(())));
+                if ok && let Command::SeekTo(position)=cmd {
+                    let mut updated=report.clone();
+                    updated.state.at=Instant::now();
+                    updated.state.position=position;
+                    push("Connected",Some(updated));
+                }
+                let _=done.send(ok);
+                // Reconcile immediately, including on ambiguous timeouts.
+                due=tokio::time::Instant::now();
+                continue;
+            }
+            response=async{
+                tokio::time::sleep_until(due).await;
+                let start=Instant::now();
+                (start,timeout(Duration::from_secs(4),api.api_get("me/player",&Default::default())).await)
+            }=>response,
+        };
         let mut delay = Duration::from_millis(1200);
         let status = match result {
             Ok(Ok(body)) => {
@@ -210,29 +241,7 @@ async fn run(
             }
         };
         push(status, active.clone());
-        let timer = tokio::time::sleep(delay);
-        tokio::pin!(timer);
-        loop {
-            tokio::select! {
-                _=&mut timer=>break,
-                request=rx.recv()=>{
-                    let Some((track,cmd,done))=request else{return};
-                    if done.is_closed(){continue}
-                    let Some(report)=active.as_ref().filter(|r|r.track==track && r.controls.allows(cmd))else{let _=done.send(false);continue};
-                    let ok=matches!(timeout(Duration::from_millis(1700),control(&api,cmd,report.state.playing)).await,Ok(Ok(())));
-                    // Acknowledge a seek with the accepted position before the
-                    // next HTTP poll, so the dock never revisits the old time.
-                    if ok && let Command::SeekTo(position)=cmd {
-                        let mut updated=report.clone();
-                        updated.state.at=Instant::now();
-                        updated.state.position=position;
-                        push(status,Some(updated));
-                    }
-                    let _=done.send(ok);
-                    break
-                }
-            }
-        }
+        due = tokio::time::Instant::now() + delay;
     }
 }
 
@@ -260,12 +269,20 @@ impl Link {
     pub fn update(&self) -> Update {
         self.state.borrow().clone()
     }
-    pub async fn send(&self, track: &TrackInfo, cmd: Command) -> Result<()> {
+    pub async fn send(
+        &self,
+        track: &TrackInfo,
+        cmd: Command,
+        deadline: tokio::time::Instant,
+    ) -> Result<()> {
         let (done, ack) = oneshot::channel();
         self.commands
-            .try_send((track.clone(), cmd, done))
+            .try_send((track.clone(), cmd, deadline, done))
             .map_err(|_| anyhow::anyhow!("Spotify unavailable"))?;
-        anyhow::ensure!(ack.await?, "Spotify rejected control");
+        anyhow::ensure!(
+            tokio::time::timeout_at(deadline, ack).await??,
+            "Spotify rejected control"
+        );
         Ok(())
     }
 }
@@ -304,6 +321,16 @@ mod tests {
                 .unwrap(),
             state
         );
+    }
+    #[test]
+    fn new_cover_url_resets_download_state() {
+        let mut data = serde_json::json!({"item":{"name":"Demo","artists":[],"duration_ms":165000,"album":{"images":[{"url":"https://example.invalid/one"}]}},"is_playing":true,"progress_ms":1000});
+        let first = playback(&data, Instant::now(), None).unwrap();
+        let same = playback(&data, Instant::now(), Some(&first)).unwrap();
+        assert!(Arc::ptr_eq(&first.art, &same.art));
+        data["item"]["album"]["images"][0]["url"] = Value::from("https://example.invalid/two");
+        let next = playback(&data, Instant::now(), Some(&same)).unwrap();
+        assert!(!Arc::ptr_eq(&first.art, &next.art));
     }
     #[test]
     fn restrictions_and_progress() {

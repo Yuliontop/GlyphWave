@@ -5,7 +5,7 @@ use std::{
     fs,
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{Arc, Mutex, mpsc},
     thread,
 };
 
@@ -215,19 +215,26 @@ impl Settings {
             },
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 let s = Self::default();
-                s.save(path)?;
-                Ok(s)
+                s.save(path, None)?;
+                Self::decode(&fs::read_to_string(path)?)
             }
             Err(e) => Err(e.into()),
         }
     }
     // Preserve hand-written comments and unrecognized keys when possible.
-    fn merge(&self, old: &str) -> Result<String> {
+    fn merge(&self, old: &str, previous: Option<&Self>) -> Result<String> {
         let mut table = toml::Table::try_from(self)?;
         let mut comments = String::new();
+        let before = previous.map(toml::Table::try_from).transpose()?;
         if !old.is_empty() {
             for (k, v) in toml::from_str::<toml::Table>(old)? {
-                table.entry(k).or_insert(v);
+                // Only apply local edits. Keep unrelated edits from another
+                // running instance, as well as keys from other builds.
+                if before.as_ref().is_some_and(|b| b.get(&k) == table.get(&k)) {
+                    table.insert(k, v);
+                } else {
+                    table.entry(k).or_insert(v);
+                }
             }
             for comment in old.lines().filter(|s| s.trim_start().starts_with('#')) {
                 comments.push_str(comment);
@@ -236,10 +243,18 @@ impl Settings {
         }
         Ok(comments + &toml::to_string_pretty(&table)?)
     }
-    fn save(&self, path: &Path) -> Result<()> {
+    fn save(&self, path: &Path, previous: Option<&Self>) -> Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
+        // Use a stable sibling, since the settings inode is replaced on save.
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path.with_added_extension("lock"))?;
+        lock.lock()?;
         let mut old = String::new();
         match fs::read(path) {
             Ok(bytes) => {
@@ -258,7 +273,10 @@ impl Settings {
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
-        let text = self.merge(&old)?;
+        if previous.is_none() && !old.is_empty() {
+            return Ok(());
+        }
+        let text = self.merge(&old, previous)?;
         let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
         let mut f = fs::File::create(&tmp)?;
         f.write_all(text.as_bytes())?;
@@ -269,59 +287,69 @@ impl Settings {
     }
 }
 
-// A single writer orders edits and drains on shutdown. No file I/O on the render thread.
-pub struct Store {
-    sender: Option<mpsc::Sender<Settings>>,
-    receipts: mpsc::Receiver<bool>,
-    thread: Option<thread::JoinHandle<()>>,
-    pending: usize,
+// At most one in-flight save plus the newest pending snapshot. No disk
+// operations or blocking channel sends on the render thread.
+#[derive(Default)]
+struct Writes {
+    latest: Option<(u64, Settings)>,
+    completed: u64,
     failed: bool,
 }
+pub struct Store {
+    sender: Option<mpsc::SyncSender<()>>,
+    state: Arc<Mutex<Writes>>,
+    thread: Option<thread::JoinHandle<()>>,
+    revision: u64,
+}
 impl Store {
-    pub fn new() -> Result<Self> {
-        Self::open(Settings::path()?)
+    pub fn new(initial: &Settings) -> Result<Self> {
+        Self::open(Settings::path()?, initial.clone())
     }
-    fn open(path: PathBuf) -> Result<Self> {
-        let (sender, rx) = mpsc::channel::<Settings>();
-        let (tx, receipts) = mpsc::channel();
-        let thread = thread::Builder::new()
+    fn open(path: PathBuf, mut previous: Settings) -> Result<Self> {
+        let (sender, rx) = mpsc::sync_channel(1);
+        let state = Arc::new(Mutex::new(Writes::default()));
+        let shared = state.clone();
+        let worker = thread::Builder::new()
             .name("settings".into())
             .spawn(move || {
-                for s in rx {
-                    let result = s.save(&path);
-                    if let Err(e) = &result {
-                        tracing::warn!(%e,"Settings save failed");
+                for () in rx {
+                    let next = shared.lock().unwrap().latest.take();
+                    let Some((revision, s)) = next else { continue };
+                    let result = s.save(&path, Some(&previous));
+                    if let Err(error) = &result {
+                        tracing::warn!(%error,"Settings save failed");
+                    } else {
+                        previous = s;
                     }
-                    let _ = tx.send(result.is_ok());
+                    let mut status = shared.lock().unwrap();
+                    status.completed = revision;
+                    status.failed = result.is_err();
                 }
             })?;
         Ok(Self {
             sender: Some(sender),
-            thread: Some(thread),
-            receipts,
-            pending: 0,
-            failed: false,
+            state,
+            thread: Some(worker),
+            revision: 0,
         })
     }
     pub fn save(&mut self, s: &Settings) {
-        if self
-            .sender
-            .as_ref()
-            .is_some_and(|tx| tx.send(s.clone()).is_ok())
+        self.revision += 1;
+        self.state.lock().unwrap().latest = Some((self.revision, s.clone()));
+        if let Some(sender) = &self.sender
+            && matches!(
+                sender.try_send(()),
+                Err(mpsc::TrySendError::Disconnected(_))
+            )
         {
-            self.pending += 1
-        } else {
-            self.failed = true
+            self.state.lock().unwrap().failed = true;
         }
     }
-    pub fn status(&mut self) -> &'static str {
-        for ok in self.receipts.try_iter() {
-            self.failed = !ok;
-            self.pending = self.pending.saturating_sub(1)
-        }
-        if self.failed {
+    pub fn status(&self) -> &'static str {
+        let state = self.state.lock().unwrap();
+        if state.failed || self.thread.as_ref().is_some_and(|t| t.is_finished()) {
             "Save failed"
-        } else if self.pending > 0 {
+        } else if state.completed != self.revision {
             "Saving..."
         } else {
             "Saved"
@@ -351,7 +379,7 @@ mod tests {
         )?;
         let legacy = Settings::read(&path)?;
         assert!(legacy.netease_enabled && legacy.font_size == 8);
-        let mut store = Store::open(path.clone())?;
+        let mut store = Store::open(path.clone(), legacy.clone())?;
         store.save(&legacy);
         s.scene = crate::scenes::Kind::Pond;
         s.fps = 0;
@@ -367,13 +395,59 @@ mod tests {
             assert_eq!(Settings::read(&path)?, Settings::default());
             assert_eq!(fs::read_to_string(&path)?, bad);
         }
-        s.save(&path)?;
+        s.save(&path, Some(&legacy))?;
         assert_eq!(Settings::read(&path)?, s);
-        assert_eq!(fs::read_dir(&dir)?.count(), 2);
+        assert_eq!(fs::read_dir(&dir)?.count(), 3);
         for entry in fs::read_dir(&dir)? {
             fs::remove_file(entry?.path())?;
         }
         fs::remove_dir(dir)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod qa_regression {
+    use super::*;
+    #[test]
+    fn slow_writer_keeps_only_last_pending_change() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("{}.toml", uuid::Uuid::new_v4()));
+        let mut s = Settings::read(&path)?;
+        let guard = fs::File::open(path.with_added_extension("lock"))?;
+        guard.lock()?;
+        let mut store = Store::open(path.clone(), s.clone())?;
+        for fps in 30..=500 {
+            s.fps = fps;
+            store.save(&s);
+        }
+        assert_eq!(store.status(), "Saving...");
+        drop(guard);
+        drop(store);
+        assert_eq!(Settings::read(&path)?.fps, 500);
+        fs::remove_file(path.with_added_extension("lock"))?;
+        fs::remove_file(path)?;
+        Ok(())
+    }
+    #[test]
+    fn qa_concurrent_saves() {
+        let dir = std::env::temp_dir();
+
+        let path = dir.join(format!("{}.toml", uuid::Uuid::new_v4()));
+        let mut a = Settings::read(&path).unwrap();
+        let mut b = Settings::read(&path).unwrap();
+        let a_before = a.clone();
+        let b_before = b.clone();
+        a.reduce_motion = true;
+        a.save(&path, Some(&a_before)).unwrap();
+        b.fps = 120;
+        b.save(&path, Some(&b_before)).unwrap();
+        let s = Settings::read(&path).unwrap();
+        println!(
+            "after second save reduce_motion={} fps={}",
+            s.reduce_motion, s.fps
+        );
+        std::fs::remove_file(path.with_added_extension("lock")).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!(s.reduce_motion && s.fps == 120)
     }
 }
